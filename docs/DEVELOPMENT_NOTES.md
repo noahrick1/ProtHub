@@ -5055,6 +5055,18 @@ Chronological, oldest first. Each `M<n>` entry records what changed and why; sou
     yet determined whether the threaded loads make it likelier; a same-load comparison was abandoned
     because the development machine (4 cores, little free RAM) could not run six Qt processes in
     parallel. Run the suite in CI (clean environment, more headroom) to settle it.
+  - **CI (`.github/workflows/tests.yml`)** runs the full suite on every push in a clean
+    environment built from `environment.yml` (ubuntu-24.04, no VMD, no CHARMM36 pool). Its first run
+    exposed gaps a developer machine hides, now fixed: tests needing the base CHARMM topologies
+    (`test_toppar`, `test_openmm_psf`; helper `tests/_charmm36.have_topologies`) and VMD
+    (`test_ui_hpc`'s pulled-simulation block) skip when those are absent, and the layout test pins
+    Noto Sans 9 pt (skips if absent; CI installs `fonts-noto-core`). Emulating a runner locally
+    needs VMD hidden *and* `toppar._vmd_top_dirs` emptied -- a VMD under `/usr/local/lib/vmd` is
+    found regardless of `find_binary`.
+  - **Known layout limits (follow-up):** the tool-dock panels overflow horizontally at the dock's
+    minimum width with a wider font (DejaVu Sans: Jobs by ~41 px), and with the *real stylesheet*
+    applied even on Noto Sans the System-building tab overflows by ~10 px -- the layout test does
+    not apply the theme, so it does not see this.
   - New coverage: `tests/test_ui_namd_export.py`, `tests/test_repo_hygiene.py`
     (no licensed file tracked), and `test_hpc.py`'s
     `test_namd_export_and_fep_script_gating`.

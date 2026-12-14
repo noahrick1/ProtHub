@@ -22,10 +22,15 @@ from prothub.core import io_mol2 as IM
 from prothub.core.metals import MetalSite, Ligand
 from prothub.core.disulfides import DisulfidePair
 
+from _charmm36 import have_topologies, TOPOLOGY_SKIP
+
 D = Path(__file__).resolve().parents[1] / "prothub" / "examples"
 
 
 def test_toppar_index():
+    if not have_topologies():
+        print(TOPOLOGY_SKIP)
+        return
     kr = TP.known_residues()
     assert "ALA" in kr and "TIP3" in kr, "base residues must index"
     # HEME resolves to a heme stream file if the pool is downloaded; either way
@@ -101,6 +106,9 @@ def test_truncation_alias():
     find_truncation_candidates + resname_aliases threading is what lets a
     user resolve that instead of Generate PSF just failing on an "unknown"
     residue."""
+    if not have_topologies():
+        print(TOPOLOGY_SKIP)
+        return
     def body():
         matched, unmatched = TP.check_residues(["ALA", "ZORB"])
         assert unmatched == ["ZORB"], unmatched

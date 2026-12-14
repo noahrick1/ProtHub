@@ -13,3 +13,13 @@ POOL_SKIP = ("SKIP: CHARMM36 parameter pool not downloaded -- ProtHub fetches it
 
 def have_pool() -> bool:
     return bool(TP.parameter_files())
+
+
+TOPOLOGY_SKIP = ("SKIP: no CHARMM topology files (neither the downloaded CHARMM36 pool nor VMD's "
+                 "bundled set) -- this check needs them")
+
+
+def have_topologies() -> bool:
+    """The base CHARMM topologies (ALA, TIP3, ...) come from the downloaded pool or from a VMD
+    install; a machine with neither (e.g. a CI runner) has none."""
+    return "ALA" in TP.known_residues()

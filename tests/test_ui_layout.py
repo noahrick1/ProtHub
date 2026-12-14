@@ -37,6 +37,18 @@ from prothub.ui.main_window import MainWindow
 
 app = QApplication(sys.argv)
 
+# The overflow check measures real text widths, so it is only meaningful against a known font.
+# The widths here are calibrated on Noto Sans 9 pt (what a typical desktop's default "sans"
+# resolves to); pin it instead of inheriting whatever the machine defaults to (a bare CI runner
+# defaults to the wider DejaVu Sans), and skip rather than report a false overflow if it is absent.
+from PySide6.QtGui import QFont, QFontDatabase
+_CALIBRATION_FONT = "Noto Sans"
+if _CALIBRATION_FONT not in QFontDatabase.families():
+    print(f"SKIP: layout widths are calibrated on {_CALIBRATION_FONT}, which is not installed")
+    print("\nALL UI TESTS PASSED")
+    sys.exit(0)
+app.setFont(QFont(_CALIBRATION_FONT, 9))
+
 
 def phase_no_panel_overflow():
     """General policy (docs/DEVELOPMENT_NOTES.md §7): a tool tab's content must

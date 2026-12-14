@@ -25,6 +25,7 @@ from prothub.builds.charmm import backend as BK
 from prothub.builds.charmm import openmm_psf as OP
 from prothub.builds.charmm import openmm_struct as OS
 from prothub.builds.charmm import validate as VAL
+from _charmm36 import have_topologies, TOPOLOGY_SKIP
 
 D = Path(__file__).resolve().parents[1] / "prothub" / "examples"
 
@@ -96,6 +97,9 @@ def test_validator_catches_corruption():
     import parmed
     if not BK.available_backends():
         print("  SKIP: no PSF backend available")
+        return
+    if not have_topologies():
+        print("  " + TOPOLOGY_SKIP)
         return
     with tempfile.TemporaryDirectory() as td:
         td = Path(td)

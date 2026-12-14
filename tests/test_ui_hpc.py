@@ -1033,68 +1033,72 @@ def phase_sim_setup():
         # just download files) -- build a realistic pulled-simulation layout
         # (input/*.psf,*.pdb + <name>/<NN>_<kind>/<NN>_01.dcd, matching
         # hpc_engine.stage_project's own layout) around a real generated PSF.
-        import shutil
-        import MDAnalysis as UI_MDA
-        from prothub.core.assembly import Assembly
-        from prothub.builds.charmm import psfbuilder as UI_PB
-        from prothub.ui.main_window import EXAMPLES
+        from prothub.builds.charmm import psfbuilder as _PB_VMD
+        if _PB_VMD.find_vmd() is None:
+            print("SKIP: VMD not found -- pulled-simulation structure+trajectory offer unverified")
+        else:
+            import shutil
+            import MDAnalysis as UI_MDA
+            from prothub.core.assembly import Assembly
+            from prothub.builds.charmm import psfbuilder as UI_PB
+            from prothub.ui.main_window import EXAMPLES
 
-        with tempfile.TemporaryDirectory() as psf_td:
-            psf_td = Path(psf_td)
-            # A throwaway Assembly, not win.ctx.asm -- this is just scratch input
-            # for building the fixture PSF/dcd files below, not meant to
-            # become a tracked structure in the running window.
-            small = Assembly().load(EXAMPLES / "1UBQ.pdb")
-            psf_res = UI_PB.generate_psf(small.universe, psf_td / "ubq.psf")
-            assert psf_res.ok, psf_res.error
-            traj_u = UI_MDA.Universe(str(psf_res.psf_path), str(psf_res.pdb_path))
+            with tempfile.TemporaryDirectory() as psf_td:
+                psf_td = Path(psf_td)
+                # A throwaway Assembly, not win.ctx.asm -- this is just scratch input
+                # for building the fixture PSF/dcd files below, not meant to
+                # become a tracked structure in the running window.
+                small = Assembly().load(EXAMPLES / "1UBQ.pdb")
+                psf_res = UI_PB.generate_psf(small.universe, psf_td / "ubq.psf")
+                assert psf_res.ok, psf_res.error
+                traj_u = UI_MDA.Universe(str(psf_res.psf_path), str(psf_res.pdb_path))
 
-            traj_dest = Path(tempfile.mkdtemp()) / "pulled_traj"
-            sim_name = "traj_run"
-            (traj_dest / "input").mkdir(parents=True)
-            shutil.copy(psf_res.psf_path, traj_dest / "input" / "ubq.psf")
-            shutil.copy(psf_res.pdb_path, traj_dest / "input" / "ubq.pdb")
-            # Which JobKind produced this pulled directory -- read back by
-            # _offer_load_pulled_sim (see hpc_engine.JOB_KIND_MARKER) to know
-            # which outputs to look for; a real stage_project() run writes
-            # this automatically, this fixture writes it directly since
-            # staging itself is faked above.
-            (traj_dest / HE_MOD.JOB_KIND_MARKER).write_text("namd")
-            run_dir = traj_dest / sim_name
-            for stage in ("01_minimize", "02_NVT"):
-                sd = run_dir / stage
-                sd.mkdir(parents=True)
-                with UI_MDA.Writer(str(sd / f"{stage[:2]}_01.dcd"), traj_u.atoms.n_atoms) as w:
-                    for _ in range(3):
-                        w.write(traj_u.atoms)
+                traj_dest = Path(tempfile.mkdtemp()) / "pulled_traj"
+                sim_name = "traj_run"
+                (traj_dest / "input").mkdir(parents=True)
+                shutil.copy(psf_res.psf_path, traj_dest / "input" / "ubq.psf")
+                shutil.copy(psf_res.pdb_path, traj_dest / "input" / "ubq.pdb")
+                # Which JobKind produced this pulled directory -- read back by
+                # _offer_load_pulled_sim (see hpc_engine.JOB_KIND_MARKER) to know
+                # which outputs to look for; a real stage_project() run writes
+                # this automatically, this fixture writes it directly since
+                # staging itself is faked above.
+                (traj_dest / HE_MOD.JOB_KIND_MARKER).write_text("namd")
+                run_dir = traj_dest / sim_name
+                for stage in ("01_minimize", "02_NVT"):
+                    sd = run_dir / stage
+                    sd.mkdir(parents=True)
+                    with UI_MDA.Writer(str(sd / f"{stage[:2]}_01.dcd"), traj_u.atoms.n_atoms) as w:
+                        for _ in range(3):
+                            w.write(traj_u.atoms)
 
-            def _fake_pull_directory_traj(client, remote_dir, local_dir, progress=None):
-                return HPC_MOD.PullResult(True, n_files=8, n_bytes=100, local_dir=local_dir)
+                def _fake_pull_directory_traj(client, remote_dir, local_dir, progress=None):
+                    return HPC_MOD.PullResult(True, n_files=8, n_bytes=100, local_dir=local_dir)
 
-            asked = []
-            orig_question = QMessageBox.question
-            QMessageBox.question = staticmethod(
-                lambda *a, **k: (asked.append(a[2]), QMessageBox.Yes)[-1])
-            HPC_MOD.pull_directory = _fake_pull_directory_traj
-            QFileDialog.getExistingDirectory = staticmethod(lambda *a, **kw: str(traj_dest))
-            n_before = len(win.ctx.asm.components)
-            try:
-                win._on_pull_sim(sim_name)
-                app.processEvents()
-            finally:
-                HPC_MOD.pull_directory = orig_pull
-                QFileDialog.getExistingDirectory = orig_getdir
-                QMessageBox.question = orig_question
+                asked = []
+                orig_question = QMessageBox.question
+                QMessageBox.question = staticmethod(
+                    lambda *a, **k: (asked.append(a[2]), QMessageBox.Yes)[-1])
+                HPC_MOD.pull_directory = _fake_pull_directory_traj
+                QFileDialog.getExistingDirectory = staticmethod(lambda *a, **kw: str(traj_dest))
+                n_before = len(win.ctx.asm.components)
+                try:
+                    win._on_pull_sim(sim_name)
+                    app.processEvents()
+                finally:
+                    HPC_MOD.pull_directory = orig_pull
+                    QFileDialog.getExistingDirectory = orig_getdir
+                    QMessageBox.question = orig_question
 
-            assert asked and "2 file" in asked[-1], asked
-            assert len(win.ctx.asm.components) == n_before + 1, "expected a new loaded structure"
-            loaded = win.ctx.asm.components[-1]
-            assert loaded.n_atoms == psf_res.n_atoms
-            assert loaded.trajectory is not None, "expected a chained trajectory to be attached"
-            assert loaded.trajectory.n_frames == 6, (
-                "expected 2 stages x 3 frames chained together", loaded.trajectory.n_frames)
-            assert win.ctx._traj_frame.get(loaded.name) == 5, "expected the viewer to jump to the last frame"
-        print("PULL RESULTS OFFERS TO LOAD STRUCTURE+TRAJECTORY UI OK")
+                assert asked and "2 file" in asked[-1], asked
+                assert len(win.ctx.asm.components) == n_before + 1, "expected a new loaded structure"
+                loaded = win.ctx.asm.components[-1]
+                assert loaded.n_atoms == psf_res.n_atoms
+                assert loaded.trajectory is not None, "expected a chained trajectory to be attached"
+                assert loaded.trajectory.n_frames == 6, (
+                    "expected 2 stages x 3 frames chained together", loaded.trajectory.n_frames)
+                assert win.ctx._traj_frame.get(loaded.name) == 5, "expected the viewer to jump to the last frame"
+            print("PULL RESULTS OFFERS TO LOAD STRUCTURE+TRAJECTORY UI OK")
 
         # -- Delete: confirmation-gated, deletes on the resource (remote) or
         # on disk (local), then re-scans the list either way.
