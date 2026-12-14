@@ -1,0 +1,61 @@
+name: Tests
+
+# The full headless suite (tests/run_tests.sh) in a clean environment built from
+# environment.yml -- what a fresh clone gets: no downloaded CHARMM36 pool, no VMD,
+# no licensed NAMD files. Checks that need those skip, so this is the portable core.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# A newer push supersedes a run that is still going.
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    # Pinned (not ubuntu-latest): the system-library names below differ between Ubuntu releases.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+
+      # QtWebEngine (the 3D viewer is created even in the offscreen tests) needs these on a
+      # bare runner; the conda env supplies the Qt libraries themselves.
+      - name: System libraries for QtWebEngine
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libnss3 libxcomposite1 libxdamage1 libxrandr2 libxtst6 libasound2t64 \
+            libxkbcommon0 libxkbcommon-x11-0 libegl1 libgl1 libopengl0 libdbus-1-3 \
+            libfontconfig1 libxshmfence1 libxcb-cursor0 libxcb-icccm4 libxcb-image0 \
+            libxcb-keysyms1 libxcb-render-util0 libxcb-shape0 libxcb-xinerama0 libxcb-xkb1
+
+      - name: Cache conda packages
+        uses: actions/cache@v4
+        with:
+          path: ~/conda_pkgs_dir
+          key: conda-pkgs-${{ runner.os }}-${{ hashFiles('environment.yml') }}
+
+      - name: Create the conda environment
+        uses: conda-incubator/setup-miniconda@v3
+        with:
+          miniforge-version: latest
+          activate-environment: prothub
+          environment-file: environment.yml
+          auto-activate-base: false
+
+      - name: Environment summary
+        shell: bash -el {0}
+        run: |
+          python --version
+          which python gmx tleap || true
+          python -c "import PySide6, MDAnalysis, openmm; print('PySide6', PySide6.__version__)"
+
+      - name: Run the test suite
+        shell: bash -el {0}
+        run: |
+          export PROTHUB_PYTHON="$(which python)"
+          ./tests/run_tests.sh
