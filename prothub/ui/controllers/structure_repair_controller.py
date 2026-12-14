@@ -39,6 +39,7 @@ from prothub.core.presets import PRESETS
 from prothub.ui.altloc_dialog import AltlocDialog
 from prothub.ui.solvent_dialog import SolventDialog
 from prothub.viewer.representations import RepEntry
+from prothub.ui.background import run_blocking
 
 # Å. Past this a refinement has stopped producing a molecule -- the PDB writer
 # refuses coordinates outside -1000..9999.999, and NGL sizes its buffers from
@@ -172,12 +173,8 @@ class StructureRepairController:
     def _fill_target(self, comp, ident) -> None:
         from prothub.core import rebuild as RB
         self.win.statusBar().showMessage("Building residues via ProMod3…")
-        QApplication.setOverrideCursor(Qt.WaitCursor)
-        QApplication.processEvents()
-        try:
-            res = RB.fill_gaps(comp.universe, comp.source, [ident], backend="promod3")
-        finally:
-            QApplication.restoreOverrideCursor()
+        res = run_blocking(self.win, RB.fill_gaps, comp.universe, comp.source, [ident], backend="promod3",
+                label="Filling the gap…")
         if not self._commit_fill(comp, res, boundaries=self._format_boundaries(ident)):
             return
         # Refresh the (merged) gap list -- the filled gap is gone -- and
@@ -254,12 +251,8 @@ class StructureRepairController:
     def _fill_hole(self, comp, hole) -> None:
         from prothub.core import rebuild as RB
         self.win.statusBar().showMessage("Building native loop via ProMod3…")
-        QApplication.setOverrideCursor(Qt.WaitCursor)
-        QApplication.processEvents()
-        try:
-            res = RB.fill_fusion_hole(comp.universe, hole, backend="promod3")
-        finally:
-            QApplication.restoreOverrideCursor()
+        res = run_blocking(self.win, RB.fill_fusion_hole, comp.universe, hole, backend="promod3",
+                label="Filling the gap…")
         boundaries = self._format_boundaries((hole.chain, hole.anchor_before, hole.anchor_after))
         if not self._commit_fill(comp, res, what="native loop residue(s)", boundaries=boundaries):
             return
@@ -327,12 +320,8 @@ class StructureRepairController:
             return
         from prothub.core import mutations as MU
         self.win.statusBar().showMessage("Reverting mutation(s) via PDBFixer…")
-        QApplication.setOverrideCursor(Qt.WaitCursor)
-        QApplication.processEvents()
-        try:
-            res = MU.revert_mutations(comp.universe, comp.source, targets)
-        finally:
-            QApplication.restoreOverrideCursor()
+        res = run_blocking(self.win, MU.revert_mutations, comp.universe, comp.source, targets,
+                label="Reverting mutations…")
         if not res.ok:
             QMessageBox.warning(self.win, "Revert failed", res.error)
             self.modeling_panel.set_status(res.error)
@@ -704,12 +693,8 @@ class StructureRepairController:
         if not comp:
             return
         self.win.statusBar().showMessage("Scanning for buried hydration sites…")
-        QApplication.setOverrideCursor(Qt.WaitCursor)
-        QApplication.processEvents()
-        try:
-            result = HY.find_buried_hydration_sites(comp.universe)
-        finally:
-            QApplication.restoreOverrideCursor()
+        result = run_blocking(self.win, HY.find_buried_hydration_sites, comp.universe,
+                label="Finding buried water sites…")
         if not result.ok:
             QMessageBox.warning(self.win, "Hydrate buried sites", result.error)
             return
@@ -796,12 +781,8 @@ class StructureRepairController:
             return
         from prothub.core import membrane_download as MDL
         self.win.statusBar().showMessage(f"Downloading '{preset.label}'…")
-        QApplication.setOverrideCursor(Qt.WaitCursor)
-        QApplication.processEvents()
-        try:
-            res = MDL.download_patch(preset)
-        finally:
-            QApplication.restoreOverrideCursor()
+        res = run_blocking(self.win, MDL.download_patch, preset,
+                label="Downloading the membrane patch…")
         self.modeling_panel.refresh_membrane_preset_state()
         if not res.ok:
             QMessageBox.critical(self.win, "Membrane preset download failed", res.error)
@@ -891,23 +872,27 @@ class StructureRepairController:
             return
         full_x, full_y = self.modeling_panel.current_membrane_size()
         self.win.statusBar().showMessage("Tiling membrane patch and checking for clashes…")
-        QApplication.setOverrideCursor(Qt.WaitCursor)
-        QApplication.processEvents()
-        try:
+        plane = self._membrane_plane
+
+        def _work():
+            # Everything slow, and nothing that touches a widget: failures come
+            # back as a message for the UI thread to show.
             tile_dir = Path(tempfile.mkdtemp(prefix="prothub_membrane_tile_"))
             tiled = ME.tile_patch(preset, full_x, full_y, tile_dir)
             if not tiled.ok:
-                QMessageBox.warning(self.win, "Embed failed", tiled.error)
-                return
+                return tiled.error, None, None
             patch_u = ME.load_patch_files(tiled.psf_path, tiled.pdb_path)
-            plan = ME.plan_embed(comp.universe, patch_u, self._membrane_plane, preset_key=key,
+            plan = ME.plan_embed(comp.universe, patch_u, plane, preset_key=key,
                                  half_x=full_x / 2.0, half_y=full_y / 2.0)
             if not plan.ok:
-                QMessageBox.warning(self.win, "Embed failed", plan.error)
-                return
-            res = ME.embed(self.ctx.asm, comp, plan, preset, name=f"{comp.name}_membrane")
-        finally:
-            QApplication.restoreOverrideCursor()
+                return plan.error, None, None
+            return None, plan, ME.embed(self.ctx.asm, comp, plan, preset,
+                                        name=f"{comp.name}_membrane")
+
+        warning, plan, res = run_blocking(self.win, _work, label="Embedding the protein in the membrane…")
+        if warning:
+            QMessageBox.warning(self.win, "Embed failed", warning)
+            return
         if not res.ok:
             QMessageBox.warning(self.win, "Embed failed", res.error)
             self.modeling_panel.set_status(res.error)
@@ -961,12 +946,8 @@ class StructureRepairController:
             return
 
         self.win.statusBar().showMessage("Solvating (gmx solvate)… this can take a moment")
-        QApplication.setOverrideCursor(Qt.WaitCursor)
-        QApplication.processEvents()
-        try:
-            solv_res = SV.solvate_box(comp.universe, padding=padding)
-        finally:
-            QApplication.restoreOverrideCursor()
+        solv_res = run_blocking(self.win, SV.solvate_box, comp.universe, padding=padding,
+                label="Solvating (gmx solvate)…")
 
         if not solv_res.ok:
             QMessageBox.critical(self.win, "Solvate failed", solv_res.error or "See log.")
@@ -991,21 +972,18 @@ class StructureRepairController:
             return
 
         self.win.statusBar().showMessage("Neutralizing… this can take a moment")
-        QApplication.setOverrideCursor(Qt.WaitCursor)
-        QApplication.processEvents()
-        try:
-            # Protonation/metal confirmation lives on the System building
-            # tab's Chemistry assignment section -- reached across tabs the
-            # same way every controller reaches self.win.<other panel>,
-            # since the net-charge estimate itself (core.residue_charge) is
-            # keyed off those confirmed states, not a build target or a
-            # built PSF (neither of which Waterbox depends on at all).
-            ion_res = SV.ionize_neutralize(
-                comp.universe,
-                verdicts=self.win.system_build_panel.protonation_verdicts(),
-                metal_sites=self.win.system_build_panel.metal_sites())
-        finally:
-            QApplication.restoreOverrideCursor()
+        # Protonation/metal confirmation lives on the System building
+        # tab's Chemistry assignment section -- reached across tabs the
+        # same way every controller reaches self.win.<other panel>,
+        # since the net-charge estimate itself (core.residue_charge) is
+        # keyed off those confirmed states, not a build target or a
+        # built PSF (neither of which Waterbox depends on at all).
+        # The widget reads are call arguments, so they run on the UI thread.
+        ion_res = run_blocking(
+            self.win, SV.ionize_neutralize, comp.universe,
+            verdicts=self.win.system_build_panel.protonation_verdicts(),
+            metal_sites=self.win.system_build_panel.metal_sites(),
+            label="Adding ions…")
 
         if not ion_res.ok:
             QMessageBox.critical(self.win, "Neutralize failed", ion_res.error or "See log.")

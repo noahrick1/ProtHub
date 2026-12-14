@@ -15,6 +15,8 @@ import os, shutil, subprocess, sys, tempfile, time, warnings
 from pathlib import Path
 warnings.simplefilter("ignore")
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+# These phases run NAMD jobs, i.e. a user who built their own NAMD image.
+os.environ.setdefault("PROTHUB_NAMD_IMAGE", "ghcr.io/example/namd:test")
 os.environ.setdefault(
     "QTWEBENGINE_CHROMIUM_FLAGS",
     "--no-sandbox --disable-gpu --disable-software-rasterizer --in-process-gpu",
@@ -838,6 +840,12 @@ def phase_sim_setup():
         app.processEvents()
         assert win.jobs_panel.stage_label.text() == "Stage: —", win.jobs_panel.stage_label.text()
         print("STAGE LOG (LOCAL) UI OK")
+
+        # The local run's timer keeps ticking (every 2 s) after this phase. A tick that lands in
+        # a later phase, when a remote target is selected, would rewrite that phase's widgets and
+        # make it depend on timing -- so stop it now that the local phases are done.
+        if win.ctx._job_local_timer is not None:
+            win.ctx._job_local_timer.stop()
 
         # -- "Run simulation", remote target: push/submit/marker-write over
         # a fully mocked SSH connection (borrowed, not opened by this test —

@@ -51,7 +51,10 @@ if "--doctor" in sys.argv:
     print(diagnostics.report())
     sys.exit(0)
 
+from pathlib import Path
+
 from PySide6.QtCore import QCoreApplication, Qt
+from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication
 
 # Recommended for QtWebEngine widgets: share GL contexts across the app.
@@ -86,8 +89,15 @@ def main() -> int:
     app = QApplication(sys.argv)
     app.setOrganizationName("ProtHub")
     app.setApplicationName("ProtHub")
+    # Wayland matches a window to its prothub.desktop entry by app_id, which Qt
+    # takes from the desktop-file name -- without it the taskbar shows a generic
+    # icon. The window icon is the fallback where that match isn't made (X11).
+    app.setDesktopFileName("prothub")
+    app.setWindowIcon(QIcon(str(Path(__file__).resolve().parent / "resources" / "icon.svg")))
     apply_theme(app)
     diagnostics.log_startup_provenance()
+    from prothub.ui import stall_watchdog
+    app._stall_watchdog = stall_watchdog.install()   # logs the stack of any UI freeze >2s
     win = MainWindow()
     win.show() if getattr(win, "_had_saved_geometry", False) else win.showMaximized()
     QTimer.singleShot(5000, lambda: _check_viewer_fallback_notice(win))

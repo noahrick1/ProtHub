@@ -56,6 +56,7 @@ from prothub.builds.charmm import toppar as TP
 from prothub.builds.charmm import toppar_download as TD
 from prothub.ui.file_dialogs import QFileDialog, TOPPAR
 from prothub.viewer.representations import RepEntry
+from prothub.ui.background import on_main_thread, run_blocking
 
 
 def _build_target_options():
@@ -224,12 +225,8 @@ class SystemBuildController:
 
         self.win.statusBar().showMessage(
             "Preparing CHARMM refinement for clashing residues…")
-        QApplication.setOverrideCursor(Qt.WaitCursor)
-        QApplication.processEvents()
-        try:
-            mzr = LM.build_clash_minimizer(comp.universe, comp.psf_path, idx)
-        finally:
-            QApplication.restoreOverrideCursor()
+        mzr = run_blocking(self.win, LM.build_clash_minimizer, comp.universe, comp.psf_path, idx,
+                label="Setting up the CHARMM minimization…")
         if mzr is None:
             QMessageBox.warning(self.win, "Minimize clashes",
                 "Could not set up the CHARMM minimization for this structure.")
@@ -282,15 +279,11 @@ class SystemBuildController:
 
         self.win.statusBar().showMessage(
             f"Preparing whole-structure CHARMM minimization{env_label}…")
-        QApplication.setOverrideCursor(Qt.WaitCursor)
-        QApplication.processEvents()
-        try:
-            mzr = LM.build_clash_minimizer(comp.universe, comp.psf_path,
-                                           list(range(comp.n_atoms)),
-                                           implicit_solvent=implicit_solvent,
-                                           membrane=membrane)
-        finally:
-            QApplication.restoreOverrideCursor()
+        mzr = run_blocking(self.win, LM.build_clash_minimizer, comp.universe, comp.psf_path,
+                list(range(comp.n_atoms)),
+                implicit_solvent=implicit_solvent,
+                membrane=membrane,
+                label="Setting up the CHARMM minimization…")
         if mzr is None:
             QMessageBox.warning(self.win, "Minimize whole structure",
                 "Could not set up the CHARMM minimization for this structure.")
@@ -341,15 +334,10 @@ class SystemBuildController:
         ligand_resname = self.system_build_panel.current_ligand_resname()
         self.win.statusBar().showMessage(
             f"Preparing conformer burst (CHARMM + OBC2{env_note})…")
-        QApplication.setOverrideCursor(Qt.WaitCursor)
-        QApplication.processEvents()
-        try:
-            burst = CONF.build_conformer_burst(
-                comp.universe, comp.psf_path, ligand_resname=ligand_resname,
+        burst = run_blocking(self.win, CONF.build_conformer_burst, comp.universe, comp.psf_path, ligand_resname=ligand_resname,
                 n_frames=int(n_frames), steps_per_frame=int(steps_per_frame),
-                pocket_cutoff=float(pocket_cutoff), membrane=membrane)
-        finally:
-            QApplication.restoreOverrideCursor()
+                pocket_cutoff=float(pocket_cutoff), membrane=membrane,
+                label="Setting up the conformer ensemble…")
         if burst is None:
             QMessageBox.warning(self.win, "Conformational ensemble",
                 "Could not set up the conformer burst for this structure.")
@@ -474,12 +462,8 @@ class SystemBuildController:
 
         self.win.statusBar().showMessage(
             "Preparing CHARMM hydrogen-only refinement (heavy atoms frozen)…")
-        QApplication.setOverrideCursor(Qt.WaitCursor)
-        QApplication.processEvents()
-        try:
-            mzr = LM.build_hydrogen_minimizer(comp.universe, comp.psf_path)
-        finally:
-            QApplication.restoreOverrideCursor()
+        mzr = run_blocking(self.win, LM.build_hydrogen_minimizer, comp.universe, comp.psf_path,
+                label="Setting up the CHARMM minimization…")
         if mzr is None:
             QMessageBox.warning(self.win, "Optimize hydrogens",
                 "Could not set up the CHARMM hydrogen minimization for this structure.")
@@ -612,12 +596,8 @@ class SystemBuildController:
 
     def _on_download_toppar(self) -> None:
         self.win.statusBar().showMessage("Downloading CHARMM36 toppar (~14 MB)…")
-        QApplication.setOverrideCursor(Qt.WaitCursor)
-        QApplication.processEvents()
-        try:
-            res = TD.download_toppar()
-        finally:
-            QApplication.restoreOverrideCursor()
+        res = run_blocking(self.win, TD.download_toppar,
+                label="Downloading the CHARMM36 parameters…")
         self._refresh_pool_status()
         if res.ok:
             self.system_build_panel.set_status(
@@ -870,12 +850,9 @@ class SystemBuildController:
                 return
             targets = [(rn, Path(d) / f"{rn}.mol2") for rn in resnames]
 
-        QApplication.setOverrideCursor(Qt.WaitCursor)
-        QApplication.processEvents()
-        try:
-            results = [IM.export_mol2(comp.universe, rn, p) for rn, p in targets]
-        finally:
-            QApplication.restoreOverrideCursor()
+        results = run_blocking(
+            self.win, lambda: [IM.export_mol2(comp.universe, rn, p) for rn, p in targets],
+            label="Exporting MOL2…")
 
         ok = [r for r in results if r.ok]
         bad = [r for r in results if not r.ok]
@@ -911,12 +888,9 @@ class SystemBuildController:
                 f"AmberTools unavailable: {reason}")
             return
 
-        QApplication.setOverrideCursor(Qt.WaitCursor)
-        QApplication.processEvents()
-        try:
-            results = [ALIG.parameterize_ligand(comp.universe, rn) for rn in resnames]
-        finally:
-            QApplication.restoreOverrideCursor()
+        results = run_blocking(
+            self.win, lambda: [ALIG.parameterize_ligand(comp.universe, rn) for rn in resnames],
+            label="Parameterizing ligand(s) (antechamber)…")
 
         ok = [r for r in results if r.ok]
         bad = [r for r in results if not r.ok]
@@ -963,13 +937,11 @@ class SystemBuildController:
             targets = [(rn, Path(d) / f"{rn}.pdbqt") for rn in resnames]
 
         remarks = PROV.build_provenance_remarks(comp.source, self.win._full_history_for(comp))
-        QApplication.setOverrideCursor(Qt.WaitCursor)
-        QApplication.processEvents()
-        try:
-            results = [DOCK.prepare_ligand_pdbqt(comp.universe, rn, p, remarks=remarks)
-                      for rn, p in targets]
-        finally:
-            QApplication.restoreOverrideCursor()
+        results = run_blocking(
+            self.win,
+            lambda: [DOCK.prepare_ligand_pdbqt(comp.universe, rn, p, remarks=remarks)
+                     for rn, p in targets],
+            label="Preparing ligand PDBQT…")
 
         ok = [r for r in results if r.ok]
         bad = [r for r in results if not r.ok]
@@ -1049,12 +1021,8 @@ class SystemBuildController:
         if comp is None:
             self.system_build_panel.set_status("Select a structure first.")
             return
-        QApplication.setOverrideCursor(Qt.WaitCursor)
-        QApplication.processEvents()
-        try:
-            sites = MET.detect_sites(comp.universe)
-        finally:
-            QApplication.restoreOverrideCursor()
+        sites = run_blocking(self.win, MET.detect_sites, comp.universe,
+                label="Scanning for metal sites…")
         self.ctx._metal_universe_id = id(comp.universe)
         self.system_build_panel.set_metal_sites(sites)
         self.system_build_panel.set_status(
@@ -1091,12 +1059,8 @@ class SystemBuildController:
         if comp is None:
             self.system_build_panel.set_status("Select a structure first.")
             return
-        QApplication.setOverrideCursor(Qt.WaitCursor)
-        QApplication.processEvents()
-        try:
-            pairs = DIS.detect_pairs(comp.universe)
-        finally:
-            QApplication.restoreOverrideCursor()
+        pairs = run_blocking(self.win, DIS.detect_pairs, comp.universe,
+                label="Scanning for disulfides…")
         self.ctx._disulfide_universe_id = id(comp.universe)
         self.system_build_panel.set_disulfide_pairs(pairs)
         self.system_build_panel.set_status(
@@ -1138,12 +1102,8 @@ class SystemBuildController:
             return
 
         self.win.statusBar().showMessage("Scanning protonation states (PropKa)…")
-        QApplication.setOverrideCursor(Qt.WaitCursor)
-        QApplication.processEvents()
-        try:
-            scan = PR.predict(comp.universe, pH=pH)
-        finally:
-            QApplication.restoreOverrideCursor()
+        scan = run_blocking(self.win, PR.predict, comp.universe, pH=pH,
+                label="Predicting protonation (PropKa)…")
 
         if not scan.ok:
             QMessageBox.critical(self.win, "Protonation scan failed", scan.error or "See log.")
@@ -1424,16 +1384,15 @@ class SystemBuildController:
         self.win.statusBar().showMessage(
             f"Generating PSF via {BK.BACKEND_LABELS[BK.PSFGEN]}… "
             "(this can take a moment)")
-        QApplication.setOverrideCursor(Qt.WaitCursor)
-        QApplication.processEvents()
-        try:
-            res = BK.generate_psf(work_u, path, patches=patches,
-                                  manage_disulfides=manage_disulfides,
-                                  resname_aliases=resname_aliases,
-                                  backend=BK.PSFGEN,
-                                  confirm_segments=self._confirm_psf_segments)
-        finally:
-            QApplication.restoreOverrideCursor()
+        # The segment-confirmation callback opens a dialog, so it must run on the
+        # UI thread even though generate_psf itself runs on the worker.
+        res = run_blocking(
+            self.win, BK.generate_psf, work_u, path, patches=patches,
+            manage_disulfides=manage_disulfides,
+            resname_aliases=resname_aliases,
+            backend=BK.PSFGEN,
+            confirm_segments=on_main_thread(self._confirm_psf_segments),
+            label="Generating the PSF (psfgen)…")
 
         if res.ok:
             gen_text = (f"Generate PSF for '{comp.name}' "
@@ -1452,13 +1411,16 @@ class SystemBuildController:
             # new component (and its AddComponent command, tagged with just
             # gen_text) doesn't exist yet at this point, so gen_text is
             # appended by hand here rather than coming from _full_history_for.
-            PROV.prepend_remarks(res.pdb_path, PROV.build_provenance_remarks(
+            remarks = PROV.build_provenance_remarks(
                 comp.source, self.win._full_history_for(comp) + [gen_text],
-                resid_map=res.resid_map))
+                resid_map=res.resid_map)
+            run_blocking(self.win, PROV.prepend_remarks, res.pdb_path, remarks,
+                         label="Writing the PDB…")
 
             self.ctx._last_psf, self.ctx._last_pdb = res.psf_path, res.pdb_path
             psf_artifact = AK.Artifact(kind="psf", paths={"psf": res.psf_path, "pdb": res.pdb_path})
-            new_u = AK.get("psf").load(psf_artifact)
+            new_u = run_blocking(self.win, AK.get("psf").load, psf_artifact,
+                                 label="Loading the new PSF…")
             # psfgen renumbered any insertion-code residue; put the deposited
             # numbering back as a label so what is reported matches the file
             # and the literature, while the topology keeps its unique integers.
@@ -1508,13 +1470,10 @@ class SystemBuildController:
             self.win.statusBar().showMessage(
                 f"Parameterizing {len(ligand_resnames)} ligand(s) via antechamber… "
                 "(this can take a moment)")
-            QApplication.setOverrideCursor(Qt.WaitCursor)
-            QApplication.processEvents()
-            try:
-                ligand_results = [ALIG.parameterize_ligand(comp.universe, rn)
-                                  for rn in ligand_resnames]
-            finally:
-                QApplication.restoreOverrideCursor()
+            ligand_results = run_blocking(
+                self.win,
+                lambda: [ALIG.parameterize_ligand(comp.universe, rn) for rn in ligand_resnames],
+                label="Parameterizing ligand(s) (antechamber)…")
             failed = [r for r in ligand_results if not r.ok]
             if failed:
                 QMessageBox.critical(self.win, "Ligand parameterization failed",
@@ -1536,14 +1495,10 @@ class SystemBuildController:
 
         self.win.statusBar().showMessage(
             "Generating AMBER topology via tleap… (this can take a moment)")
-        QApplication.setOverrideCursor(Qt.WaitCursor)
-        QApplication.processEvents()
-        try:
-            res = ABK.generate_amber(comp.universe, out_prmtop, out_inpcrd,
-                                     protonation_verdicts=verdicts, disulfide_pairs=pairs,
-                                     metal_sites=sites, ligands=ligand_results)
-        finally:
-            QApplication.restoreOverrideCursor()
+        res = run_blocking(self.win, ABK.generate_amber, comp.universe, out_prmtop, out_inpcrd,
+                protonation_verdicts=verdicts, disulfide_pairs=pairs,
+                metal_sites=sites, ligands=ligand_results,
+                label="Building the AMBER topology (tleap)…")
 
         if res.ok:
             gen_text = (f"Generate AMBER topology for '{comp.name}' "
@@ -1689,9 +1644,9 @@ class SystemBuildController:
             path += ".pdbqt"
 
         self.win.statusBar().showMessage("Generating receptor PDBQT (Meeko)… this can take a moment")
-        QApplication.setOverrideCursor(Qt.WaitCursor)
-        QApplication.processEvents()
-        try:
+        remarks = PROV.build_provenance_remarks(comp.source, self.win._full_history_for(comp))
+
+        def _work():
             work_u = ACHEM.apply_confirmed_chemistry(comp.universe, verdicts, pairs)
             # source_ff="charmm" always: it's a safety net over the explicit
             # renames just applied above, not an alternative to them -- it
@@ -1707,12 +1662,10 @@ class SystemBuildController:
             if metal_identities:
                 receptor_ag = receptor_ag | DOCK.select_residues_by_identity(
                     work_u, metal_identities)
-            remarks = PROV.build_provenance_remarks(comp.source, self.win._full_history_for(comp))
-            res = DOCK.prepare_receptor_pdbqt(receptor_ag, path, remarks=remarks,
-                                              source_ff="charmm",
-                                              ligand_mol2_paths=ligand_mol2_paths)
-        finally:
-            QApplication.restoreOverrideCursor()
+            return DOCK.prepare_receptor_pdbqt(receptor_ag, path, remarks=remarks,
+                                               source_ff="charmm",
+                                               ligand_mol2_paths=ligand_mol2_paths)
+        res = run_blocking(self.win, _work, label="Generating the receptor PDBQT (Meeko)…")
 
         if res.ok:
             msg = f"Receptor PDBQT: {res.path}\n\nAtoms: {res.n_atoms}\nResidues: {res.n_residues}"

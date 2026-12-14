@@ -24,6 +24,8 @@ from PySide6.QtWidgets import QApplication, QDialog, QInputDialog, QMessageBox
 from ..context import AppContext
 from ..file_dialogs import QFileDialog, TOPPAR
 from .. import recent_items as RM
+from ..pdb_id_dialog import PdbIdDialog
+from ..recent_files_dialog import RecentFilesDialog
 from prothub.core import align as AL
 from prothub.core import artifacts as AK
 from prothub.core import altlocs as ALT
@@ -54,6 +56,7 @@ from prothub.core import io_mol2 as IM
 from prothub.core import trajectory as TR
 from prothub.core import sim_log as SL
 from prothub.viewer.representations import RepEntry, default_reps
+from prothub.ui.background import run_blocking
 
 EXAMPLES = Path(__file__).resolve().parents[2] / "examples"
 _PBC_BOX_STYLE = "PBC box"
@@ -125,6 +128,12 @@ class SessionController:
         if path and self._load_path(Path(path)) is not None:
             RM.add_recent("files", str(Path(path).resolve()))
 
+    def open_recent_dialog(self) -> None:
+        """'Recent…' toolbar button: pick a previously opened file from a list."""
+        dlg = RecentFilesDialog(self.win)
+        if dlg.exec() == QDialog.Accepted and dlg.selected_path():
+            self.open_recent_file(dlg.selected_path())
+
     def open_recent_file(self, path_str: str) -> None:
         """A 'Open…'-button recent-files menu entry was picked -- reload it
         exactly like a fresh 'Open...' would, or drop it from the list (with
@@ -144,10 +153,10 @@ class SessionController:
     def load_from_pdb_id(self) -> None:
         """'Load from PDB ID...' toolbar action: prompts for the ID, then
         fetches and loads it via :meth:`fetch_and_load_pdb_id`."""
-        pdb_id, ok = QInputDialog.getText(self.win, "Load from PDB ID", "PDB ID:")
-        if not ok or not pdb_id.strip():
+        dlg = PdbIdDialog(self.win)
+        if dlg.exec() != QDialog.Accepted or not dlg.pdb_id():
             return
-        self.fetch_and_load_pdb_id(RCSB.normalize_id(pdb_id))
+        self.fetch_and_load_pdb_id(RCSB.normalize_id(dlg.pdb_id()))
 
     def fetch_and_load_pdb_id(self, pdb_id: str) -> None:
         """Fetches the coordinate file straight from RCSB (falling back from
@@ -165,12 +174,8 @@ class SessionController:
         a repeat network round trip.
         """
         self.win.statusBar().showMessage(f"Fetching {pdb_id} from RCSB…")
-        QApplication.setOverrideCursor(Qt.WaitCursor)
-        QApplication.processEvents()
-        try:
-            res = RCSB.fetch_entry(pdb_id)
-        finally:
-            QApplication.restoreOverrideCursor()
+        res = run_blocking(self.win, RCSB.fetch_entry, pdb_id,
+                label="Fetching the structure from the PDB…")
         if not res.ok:
             QMessageBox.critical(self.win, "Load from PDB ID failed", res.error)
             self.win.statusBar().showMessage(f"Could not fetch {pdb_id}.")
@@ -254,7 +259,8 @@ class SessionController:
         (open_file/fetch_and_load_pdb_id) only do so once this confirms the
         file actually loaded."""
         try:
-            comp = self.ctx.asm.create_component(path)
+            comp = run_blocking(self.win, self.ctx.asm.create_component, path,
+                                label=f"Reading {path.name}…")
         except Exception as exc:  # unreadable / unsupported file
             QMessageBox.critical(self.win, "Load failed", f"Could not read {path.name}:\n{exc}")
             return None
@@ -479,7 +485,7 @@ class SessionController:
             return False
         path = Path(path)
         remarks = PROV.build_provenance_remarks(comp.source, self._full_history_for(comp))
-        try:
+        def _write():
             if frame is not None and comp.trajectory is not None:
                 snap = comp.universe.copy()
                 snap.atoms.positions = comp.trajectory.positions(frame)
@@ -488,6 +494,8 @@ class SessionController:
                 io_pdb.write_pdb(comp.universe, path, remarks=remarks)
             if comp.psf_path is not None:
                 shutil.copy2(comp.psf_path, path.with_suffix(".psf"))
+        try:
+            run_blocking(self.win, _write, label="Writing the PDB…")
         except Exception as exc:
             QMessageBox.critical(self.win, "Export failed", str(exc))
             return False

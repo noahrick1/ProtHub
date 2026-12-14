@@ -50,7 +50,15 @@ SIMULATION_SETUP_DIR = ENGINE_DIR / "02_Simulation_Setup"
 # precisely at script-generation time from exec_style.
 # NAMD is registration-gated, so ProtHub publishes no NAMD image. Anyone with a
 # NAMD license can build containers/namd/ themselves and point this at it.
-NAMD_IMAGE_REF = os.environ.get("PROTHUB_NAMD_IMAGE", "ghcr.io/noahrick1/prothub-namd:latest")
+NAMD_IMAGE_REF = os.environ.get("PROTHUB_NAMD_IMAGE") or "ghcr.io/noahrick1/prothub-namd:latest"
+
+
+def image_configured() -> bool:
+    """True only when the user supplied their own NAMD image
+    (``PROTHUB_NAMD_IMAGE``). The default reference points at an image
+    ProtHub does not publish, so without this NAMD jobs can be exported as a
+    folder but not run, and the image is not offered under Containers."""
+    return bool(os.environ.get("PROTHUB_NAMD_IMAGE"))
 
 # Files the engine's FEP stages source at run time. They come from the NAMD
 # distribution (not redistributable), so they are not part of the repository.
@@ -212,5 +220,6 @@ def register() -> None:
             JK.JobOutputSpec(key="trajectory", kind="trajectory", label="Trajectory",
                               discover=lambda run_dir, name: SL.discover_trajectory_files(run_dir / name)),
         ],
-        image_ref=NAMD_IMAGE_REF,
+        # Only a user-supplied image is listed (and pullable) under Containers.
+        image_ref=NAMD_IMAGE_REF if image_configured() else None,
     ))

@@ -90,6 +90,7 @@ from prothub.core.hpc_defaults import (
     TEXT_FIELD_CHOICES,
     UI_STAGE_KINDS,
 )
+from prothub.ui.background import run_blocking
 
 _ID = Qt.UserRole
 
@@ -416,11 +417,11 @@ class ResourceSetupDialog(QDialog):
         if self._client is None:
             self.status.setText(status_prefix + "Connect first.")
             return
-        QApplication.setOverrideCursor(Qt.WaitCursor)
-        QApplication.processEvents()
-        try:
-            part_res = HPC.list_partitions(self._client)
-            modules = HPC.list_available_modules(self._client)
+        client = self._client
+
+        def _scan():
+            part_res = HPC.list_partitions(client)
+            modules = HPC.list_available_modules(client)
             namd_candidates = [m for m in modules if "namd" in m.lower()]
             hidden = False
             if not namd_candidates:
@@ -430,12 +431,14 @@ class ResourceSetupDialog(QDialog):
                 # prerequisites (a compiler/MPI toolchain) are loaded first.
                 # `module spider <term>` searches the whole tree regardless,
                 # so fall back to it before giving up.
-                search = HPC.spider_search(self._client, "namd")
+                search = HPC.spider_search(client, "namd")
                 if search.ok and search.modules:
                     namd_candidates = search.modules
                     hidden = True
-        finally:
-            QApplication.restoreOverrideCursor()
+            return part_res, modules, namd_candidates, hidden
+
+        part_res, modules, namd_candidates, hidden = run_blocking(
+            self, _scan, label="Scanning the cluster (partitions and modules)…")
 
         msgs = []
         if part_res.ok:
@@ -455,7 +458,8 @@ class ResourceSetupDialog(QDialog):
         if namd_candidates:
             best = namd_candidates[0]
             self.module_pick.setCurrentText(best)
-            spider = HPC.spider_module(self._client, best)
+            spider = run_blocking(self, HPC.spider_module, self._client, best,
+                                  label="Resolving module dependencies…")
             if spider.ok:
                 self.modules.setPlainText("\n".join(spider.load_order))
                 note = (" (hidden from plain `module avail` — found via `module "
@@ -478,12 +482,8 @@ class ResourceSetupDialog(QDialog):
         if not module_name:
             self.status.setText("Pick a module first.")
             return
-        QApplication.setOverrideCursor(Qt.WaitCursor)
-        QApplication.processEvents()
-        try:
-            spider = HPC.spider_module(self._client, module_name)
-        finally:
-            QApplication.restoreOverrideCursor()
+        spider = run_blocking(self, HPC.spider_module, self._client, module_name,
+                label="Resolving module dependencies…")
         if not spider.ok:
             self.status.setText(f"spider failed: {spider.error}")
             return
@@ -568,12 +568,8 @@ class RemoteDirBrowserDialog(QDialog):
         self._list(initial_path)
 
     def _connect(self, host_alias: str) -> None:
-        QApplication.setOverrideCursor(Qt.WaitCursor)
-        QApplication.processEvents()
-        try:
-            res = HPC.connect(host_alias)
-        finally:
-            QApplication.restoreOverrideCursor()
+        res = run_blocking(self, HPC.connect, host_alias,
+                label="Connecting…")
         if not res.ok:
             self.status.setText(f"Connect failed: {res.error}")
             return
@@ -582,12 +578,8 @@ class RemoteDirBrowserDialog(QDialog):
     def _list(self, path: str) -> None:
         if self._client is None:
             return
-        QApplication.setOverrideCursor(Qt.WaitCursor)
-        QApplication.processEvents()
-        try:
-            res = HPC.list_remote_dir(self._client, path)
-        finally:
-            QApplication.restoreOverrideCursor()
+        res = run_blocking(self, HPC.list_remote_dir, self._client, path,
+                label="Listing the remote folder…")
         if not res.ok:
             self.status.setText(f"Listing failed: {res.error}")
             return
@@ -617,12 +609,16 @@ class RemoteDirBrowserDialog(QDialog):
         if not name or self._client is None:
             return
         target = posixpath.join(self.path_edit.text().strip(), name)
-        try:
-            sftp = self._client.open_sftp()
+        client = self._client
+
+        def _mkdir():
+            sftp = client.open_sftp()
             try:
                 HPC.make_remote_dir(sftp, target)
             finally:
                 sftp.close()
+        try:
+            run_blocking(self, _mkdir, label="Creating the folder…")
         except Exception as exc:
             self.status.setText(f"Create folder failed: {exc}")
             return
@@ -1712,12 +1708,8 @@ class JobsPanel(QGroupBox):
             HPC.close(self._resource_client)
             self._resource_client = None
             self._resource_client_target = None
-        QApplication.setOverrideCursor(Qt.WaitCursor)
-        QApplication.processEvents()
-        try:
-            res = HPC.connect(target.host_alias, identity_file=target.identity_file)
-        finally:
-            QApplication.restoreOverrideCursor()
+        res = run_blocking(self, HPC.connect, target.host_alias, identity_file=target.identity_file,
+                label="Connecting…")
         if not res.ok:
             self._set_connection_status(f"Connect failed: {res.error}", "attention")
             self._update_local_mode()

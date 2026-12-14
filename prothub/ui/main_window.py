@@ -15,7 +15,6 @@ from PySide6.QtWidgets import (
     QFrame,
     QLabel,
     QMainWindow,
-    QMenu,
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
@@ -23,7 +22,6 @@ from PySide6.QtWidgets import (
     QStackedWidget,
     QTabBar,
     QTabWidget,
-    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -275,36 +273,6 @@ class MainWindow(QMainWindow):
         self.addDockWidget(area, d)
         return d
 
-    def _attach_recent_menu(self, tb, action, key: str, on_pick, noun: str, label=None) -> None:
-        """Turns ``action``'s own toolbar button into a split button: the
-        main part still triggers ``action`` itself (unchanged), and a
-        dropdown arrow lists recently used ``key`` entries (recent_items.py,
-        newest first), each re-opening it via ``on_pick(value)``, plus a
-        "Clear recent" entry. Rebuilt every time it's opened so a load made
-        since the last click shows up without needing a restart."""
-        btn = tb.widgetForAction(action)
-        btn.setPopupMode(QToolButton.MenuButtonPopup)
-        menu = QMenu(btn)
-        menu.setToolTipsVisible(True)
-
-        def populate() -> None:
-            menu.clear()
-            items = RM.recent(key)
-            if not items:
-                placeholder = menu.addAction(f"(no recent {noun})")
-                placeholder.setEnabled(False)
-                return
-            for item in items:
-                entry = menu.addAction(label(item) if label else item)
-                entry.setToolTip(item)
-                entry.triggered.connect(lambda checked=False, v=item: on_pick(v))
-            menu.addSeparator()
-            clear_act = menu.addAction(f"Clear recent {noun}")
-            clear_act.triggered.connect(lambda: RM.clear_recent(key))
-
-        menu.aboutToShow.connect(populate)
-        btn.setMenu(menu)
-
     def _make_actions(self) -> None:
         tb = self.addToolBar("Main")
         tb.setObjectName("toolbar:Main")
@@ -314,8 +282,11 @@ class MainWindow(QMainWindow):
         open_act.setShortcut(QKeySequence.Open)
         open_act.triggered.connect(self.open_file)
         tb.addAction(open_act)
-        self._attach_recent_menu(tb, open_act, "files", self.session_ctl.open_recent_file,
-                                  "files", label=lambda v: Path(v).name)
+
+        recent_act = QAction("Recent…", self)
+        recent_act.setToolTip("Reopen a file you opened before.")
+        recent_act.triggered.connect(self.session_ctl.open_recent_dialog)
+        tb.addAction(recent_act)
 
         load_pdb_id_act = QAction("Load from PDB ID…", self)
         load_pdb_id_act.setToolTip(
@@ -325,8 +296,6 @@ class MainWindow(QMainWindow):
             "local file, never a requirement.")
         load_pdb_id_act.triggered.connect(self.load_from_pdb_id)
         tb.addAction(load_pdb_id_act)
-        self._attach_recent_menu(tb, load_pdb_id_act, "pdb_ids",
-                                  self.session_ctl.fetch_and_load_pdb_id, "PDB IDs")
 
         self.settings_act = QAction("Settings…", self)
         self.settings_act.setShortcut(QKeySequence.Preferences)   # Ctrl+, — unused elsewhere

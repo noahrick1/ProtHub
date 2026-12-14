@@ -6,6 +6,10 @@ in later milestones and always guard with a SKIP: message when unavailable.
 from __future__ import annotations
 
 import os
+
+# These tests exercise the container-backed NAMD run path, i.e. a user who built
+# their own NAMD image (see namd_jobkind.image_configured).
+os.environ.setdefault("PROTHUB_NAMD_IMAGE", "ghcr.io/example/namd:test")
 import shlex
 import shutil
 import subprocess

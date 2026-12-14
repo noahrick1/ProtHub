@@ -149,16 +149,45 @@ def phase_recent_items_wiring():
             RCSB.fetch_entry = orig_fetch
         print("fetch_and_load_pdb_id records to recent/pdb_ids: OK")
 
-        # both toolbar buttons became split buttons whose menu lists it
+        # The history is shown in dialogs, not in popup menus: on some Wayland sessions the
+        # toolbar-button popup opened and took clicks but was never drawn. So: no menu on
+        # either toolbar button, and the two dialogs are wired to the controller.
+        from prothub.ui.controllers import session_controller as SC
         tb = win.findChild(QToolBar, "toolbar:Main")
-        for act_text, expect_text in (("Open…", pdb_3ptb.name), ("Load from PDB ID…", "1UBQ")):
-            act = next(a for a in win.findChildren(QAction) if a.text() == act_text)
-            btn = tb.widgetForAction(act)
-            assert isinstance(btn, QToolButton) and btn.menu() is not None
-            btn.menu().aboutToShow.emit()   # same signal Qt fires on an actual click
-            texts = [a.text() for a in btn.menu().actions()]
-            assert any(expect_text in t for t in texts), (act_text, texts)
-        print("toolbar Open…/Load from PDB ID… menus list recent entries: OK")
+        for act_text in ("Open…", "Recent…", "Load from PDB ID…"):
+            act = next(a for a in tb.actions() if a.text() == act_text)
+            assert tb.widgetForAction(act).menu() is None, f"{act_text} must not use a popup menu"
+        print("toolbar Open…/Recent…/Load from PDB ID… are plain buttons (no popup menus): OK")
+
+        class _StubDialog:
+            """Stands in for a modal dialog: records construction and 'accepts' a fixed choice."""
+            result_path = ""
+            def __init__(self, parent=None): pass
+            def exec(self): return SC.QDialog.Accepted
+            def selected_path(self): return _StubDialog.result_path
+            def pdb_id(self): return _StubDialog.result_path
+
+        orig_rf, orig_pd = SC.RecentFilesDialog, SC.PdbIdDialog
+        SC.RecentFilesDialog = SC.PdbIdDialog = _StubDialog
+        try:
+            # "Recent…" -> picks a file -> it is opened (and stays in history)
+            before = len(win.ctx.asm.names())
+            _StubDialog.result_path = str(pdb_1ubq.resolve())
+            win.session_ctl.open_recent_dialog(); app.processEvents()
+            assert len(win.ctx.asm.names()) == before + 1
+            assert RM.recent("files")[0] == str(pdb_1ubq.resolve())
+            # "Load from PDB ID…" -> the ID typed/picked in the dialog is fetched and loaded
+            RM.clear_recent("pdb_ids")
+            RCSB.fetch_entry = lambda pdb_id, **k: RCSB.FetchResult(ok=True, pdb_id=pdb_id, coord_path=pdb_1ubq)
+            try:
+                _StubDialog.result_path = "1ubq"
+                win.load_from_pdb_id(); app.processEvents()
+                assert RM.recent("pdb_ids") == ["1UBQ"], RM.recent("pdb_ids")
+            finally:
+                RCSB.fetch_entry = orig_fetch
+        finally:
+            SC.RecentFilesDialog, SC.PdbIdDialog = orig_rf, orig_pd
+        print("Recent… and Load from PDB ID… open their dialogs and act on the choice: OK")
     finally:
         RealQFD.getOpenFileName = orig_open
         QMessageBox.warning, QMessageBox.critical = orig_warn, orig_crit

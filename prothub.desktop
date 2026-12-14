@@ -7,3 +7,4 @@ Icon=prothub
 Terminal=false
 Categories=Science;Chemistry;
 StartupNotify=true
+StartupWMClass=ProtHub

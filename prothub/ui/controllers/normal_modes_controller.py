@@ -16,6 +16,7 @@ from PySide6.QtWidgets import QApplication, QMessageBox
 from prothub.core import normal_modes as NM
 from prothub.ui.file_dialogs import QFileDialog
 from prothub.ui.nma_analysis_dialog import NmaAnalysisDialog
+from prothub.ui.background import run_blocking
 
 _ANIM_INTERVAL_MS = 40
 _MIN_NODES = 20
@@ -91,14 +92,9 @@ class NormalModesController:
         if opts["region"] == "pocket" and opts["ligand"]:
             region_sel = (f"byres (protein and around {opts['region_cutoff']:g} "
                           f"(resname {opts['ligand']}))")
-        QApplication.setOverrideCursor(Qt.WaitCursor)
-        QApplication.processEvents()
-        try:
-            result = NM.compute_modes(
-                comp.universe, nodes="ca" if opts["ca_only"] else "heavy",
-                region_selection=region_sel, cutoff=opts["cutoff"], n_modes=opts["n_modes"])
-        finally:
-            QApplication.restoreOverrideCursor()
+        result = run_blocking(self.win, NM.compute_modes, comp.universe, nodes="ca" if opts["ca_only"] else "heavy",
+                region_selection=region_sel, cutoff=opts["cutoff"], n_modes=opts["n_modes"],
+                label="Computing normal modes…")
         if not result.ok:
             self.ctx._nm_result = None
             self.panel.set_modes([])
@@ -340,11 +336,8 @@ class NormalModesController:
         if result is None or ref is None or ref is comp:
             self.panel.set_flex_status("Compute modes, then pick a different structure as the reference state.")
             return
-        QApplication.setOverrideCursor(Qt.WaitCursor)
-        try:
-            ta = NM.transition_analysis(comp.universe, ref.universe, result)
-        finally:
-            QApplication.restoreOverrideCursor()
+        ta = run_blocking(self.win, NM.transition_analysis, comp.universe, ref.universe, result,
+                label="Analyzing the transition…")
         if not ta.ok:
             self.panel.set_transition([], "")
             self.panel.set_flex_status(f"Transition analysis failed: {ta.error}")

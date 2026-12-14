@@ -32,7 +32,7 @@ def phase_namd_export():
     tmp = Path(tempfile.mkdtemp())
     HC.TARGETS_PATH = tmp / "cluster_targets.json"
     boxes = []
-    orig_box = {n: getattr(QMessageBox, n) for n in ("warning", "critical", "question")}
+    orig_box = {n: getattr(QMessageBox, n) for n in ("warning", "critical", "question", "information")}
     QMessageBox.warning = staticmethod(lambda *a, **k: boxes.append(("warning", a[2])))
     QMessageBox.critical = staticmethod(lambda *a, **k: boxes.append(("critical", a[2])))
     QMessageBox.question = staticmethod(lambda *a, **k: QMessageBox.Yes)
@@ -84,6 +84,16 @@ def phase_namd_export():
         assert "namd3" in script and "apptainer" not in script.lower(), script
         assert win.ctx._job_local_proc is None, "export must not launch anything"
         assert not win.ctx._job_project.bare_host, "export flag leaked into the session project"
+
+        # Without a user-built image: NAMD isn't offered under Containers, and
+        # Run explains why instead of trying to run an unpublished image.
+        assert "namd" not in [o[0] for o in HCTL._container_options()], HCTL._container_options()
+        assert win.jobs_panel.current_job_kind() == "namd"
+        shown = []
+        QMessageBox.information = staticmethod(lambda *a, **k: shown.append(a[2]))
+        win.hpc_ctl._on_run_namd_job()
+        assert shown and "Export folder" in shown[0] and "PROTHUB_NAMD_IMAGE" in shown[0], shown
+        assert win.ctx._job_local_proc is None
         print("NAMD EXPORT UI OK")
     finally:
         HCTL.QFileDialog.getExistingDirectory = orig_dir

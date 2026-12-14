@@ -60,6 +60,50 @@ def main():
     assert RM.recent("files"), "clearing one key must not touch the other"
     print("clear_recent empties only its own key: OK")
 
+    # --- every shape QSettings can hand back (histories from earlier versions) ---
+    st = QSettings()
+    st.setValue("recent/legacy", "1UBQ")                      # one-item list read back as a bare string
+    assert RM.recent("legacy") == ["1UBQ"], RM.recent("legacy")
+    st.setValue("recent/legacy", ["7NKZ", "7NJZ", "3QAK", "3", "Q", "A", "K"])   # real corrupted history
+    assert RM.recent("legacy") == ["7NKZ", "7NJZ", "3QAK"], RM.recent("legacy")
+    st.setValue("recent/legacy", None)                        # "@Invalid()" after the old clear
+    assert RM.recent("legacy") == [], RM.recent("legacy")
+    assert RM.add_recent("legacy", "4MDD") == ["4MDD"]        # ...and adding must work again
+    st.setValue("recent/legacy", "")
+    assert RM.recent("legacy") == []
+    print("legacy/odd stored shapes are read safely and repaired: OK")
+
+    # --- a list must survive a *different process* reading it, incl. one item / empty ---
+    import json, subprocess, sys
+    child = (
+        "import sys, json\n"
+        "from prothub import viewer_boot as v; v.configure_qt_paths()\n"
+        "from PySide6.QtCore import QCoreApplication, QSettings\n"
+        "app = QCoreApplication([])\n"
+        "QCoreApplication.setOrganizationName('prothub'); QCoreApplication.setApplicationName('ProtHub')\n"
+        "for f in (QSettings.Format.IniFormat, QSettings.Format.NativeFormat):\n"
+        "    QSettings.setPath(f, QSettings.Scope.UserScope, sys.argv[1])\n"
+        "from prothub.ui import recent_items as RM\n"
+        "if sys.argv[2] == 'add': RM.add_recent('xproc', sys.argv[3])\n"
+        "QSettings().sync()\n"
+        "print(json.dumps(RM.recent('xproc')))\n")
+
+    def in_new_process(*args):
+        out = subprocess.run([sys.executable, "-c", child, _SETTINGS_DIR, *args], capture_output=True,
+                             text=True, env={**os.environ, "QT_QPA_PLATFORM": "offscreen"})
+        assert out.returncode == 0, out.stderr
+        return json.loads(out.stdout.strip().splitlines()[-1])
+
+    RM.clear_recent("xproc"); QSettings().sync()
+    assert in_new_process("show") == []
+    RM.add_recent("xproc", "1UBQ"); QSettings().sync()
+    assert in_new_process("show") == ["1UBQ"], "a one-item history must not be split into characters"
+    assert in_new_process("add", "3PTB") == ["3PTB", "1UBQ"]
+    RM.clear_recent("xproc"); QSettings().sync()
+    assert in_new_process("show") == [], "an emptied history must read back as empty, not raise"
+    assert in_new_process("add", "4MDD") == ["4MDD"], "adding after a clear must work in a fresh process"
+    print("history survives a restart (one item, empty, add-after-clear): OK")
+
     print("\nRECENT ITEMS OK")
 
 

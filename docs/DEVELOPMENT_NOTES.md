@@ -4979,6 +4979,82 @@ Chronological, oldest first. Each `M<n>` entry records what changed and why; sou
     and an unmocked error dialog hung `test_ui_refinement` offscreen. They now
     skip via the shared `tests/_charmm36.py` gate (`have_pool()`); on a machine
     with the pool the real checks still run.
+  - **NAMD image only listed when user-built:** `namd_jobkind.image_ref` is set
+    only when `PROTHUB_NAMD_IMAGE` is (`image_configured()`), so NAMD no longer
+    appears under Containers with a pull for an unpublished image, and **Run**
+    for NAMD explains this and points to Export folder…. `test_hpc.py` and
+    `test_ui_hpc.py` set the variable to exercise the licensed-user run path.
+  - **UI no longer freezes on long operations:** the GNOME "not responding"
+    prompt came from every slow call (solvate, PSF generation, ligand
+    parameterization, SSH, ...) running on the UI thread behind a wait cursor.
+    `prothub/ui/background.py::run_blocking` runs the call on a worker thread
+    under a local event loop that ignores user input (so a slot can't re-enter
+    itself) and shows a busy dialog after ~0.4 s; exceptions are re-raised in
+    the caller, so call sites stay synchronous. `on_main_thread` wraps callbacks
+    that open dialogs (PSF segment confirmation). All 40 former wait-cursor
+    sites use it. Worker functions must not touch widgets: widget reads are
+    evaluated as call arguments on the UI thread. Covered by
+    `tests/test_background.py`.
+  - **The freeze persisted after that (e.g. refreshing a container's status with
+    nothing loaded), because the first sweep only found calls behind a wait
+    cursor.** The real offenders were the *passive* remote reads: the container
+    status check, the simulation-list refresh (one listing plus several SSH round
+    trips *per entry*, run on every connect/target change), the stage-log
+    refresh on every selection change, the delete guard and remote delete, and
+    the remote folder creation -- all now go through `run_blocking`, as do
+    `_load_path` (file parsing) and `export_pdb`. Regression:
+    `tests/test_ui_responsiveness.py` fakes slow remote calls and asserts the UI
+    thread's longest gap stays tiny (and fails with the old synchronous call).
+  - **`prothub/ui/stall_watchdog.py`**, started in `app.main()`: a heartbeat
+    timer on the UI thread plus a daemon watcher; if the UI thread is silent for
+    >2 s it writes the exact stack it is stuck in to
+    `~/.local/state/prothub/ui-stalls.log` (and a one-line notice to stderr),
+    then notes how long the stall lasted. `run_blocking` calls never trigger it.
+    This is how any remaining freeze should be diagnosed. Known remaining
+    UI-thread work: `_run` (executing an edit command, incl. the ParmEd PSF
+    resync on atom removal, and the viewer load of a new structure).
+  - **Recent-history dropdowns (Open…, Load from PDB ID…) went blank or filled with
+    junk:** `recent_items` stored a Python list in `QSettings`, whose INI backend
+    does not round-trip lists -- a one-item list is read back as a bare string
+    (`list("3QAK")` -> `3, Q, A, K`) and an empty list (after "Clear recent") as
+    `None`, which made `recent()` and `add_recent()` raise forever, so the menu
+    never populated again. Now stored as a JSON string; the reader accepts every
+    older shape, never raises, and drops the single-character leftovers.
+    Covered by a two-process round trip in `tests/test_recent_items.py` and a
+    dropdown-content check in `tests/test_ui_session.py`.
+  - **...and the dropdown still failed on the user's Wayland session: the popup menu
+    opened and accepted clicks but was never drawn** (confirmed from a screenshot --
+    clicking where an entry would be loaded it). Pre-populating it and restyling the
+    arrow did not help, so the toolbar no longer uses popup menus for history at all:
+    "Load from PDB ID…" opens `ui/pdb_id_dialog.py` (recent IDs listed in the prompt:
+    click fills, double-click/Enter loads, Clear recent), and a separate **Recent…**
+    button opens `ui/recent_files_dialog.py` (newest first, folder shown, double-click
+    opens). Dialogs are ordinary top-level windows, which render. Other `QMenu` popups
+    (e.g. the Structures-list context menu) are untouched; if those also fail to draw on
+    Wayland the problem is general, not specific to these buttons.
+  - **Known limit of `run_blocking`: native code that holds the GIL.** A worker thread
+    cannot keep the UI thread alive while it is inside a C/C++ call that does not release
+    the GIL (gemmi's mmCIF conversion, parts of MDAnalysis' parsing of very large
+    structures): the stall watchdog recorded a 3.9 s UI stall inside `run_blocking`
+    while loading a large PDB entry, and a 150k-atom load shows UI gaps up to ~1.3 s even
+    offscreen. Moving such work to a separate process is the remaining fix.
+  - **`test_ui_hpc` flaked under parallel load (2/6 -> fixed, 18/18):** not just timing -- two real
+    defects behind it. `_on_sim_local_tick` (the 2 s timer for a tracked local run) refreshed the stage
+    display for *that run* whatever simulation or target was selected, overwriting a selected remote
+    simulation's stage with "unknown"; and when the local process had exited it refreshed the
+    *current* target's simulation list even if that was a remote cluster (a pointless round of SSH
+    calls, and in the test it emptied the list mid-phase). Both now only act when the current target is
+    the local one (and, for the stage display, the tracked run or nothing is selected); the test also
+    stops the leftover timer after its local phases. Covered by `tests/test_ui_stage_tick.py`.
+    Method worth remembering: compare the same test under identical parallel load with the suspect
+    change on and off, then log every write to the failing widget.
+  - **Open: one timing-dependent check in a clean-clone run.** Run from a snapshot of the publishable
+    tree under heavy load, `tests/test_ui_session.py::phase_align_by_sequence` once failed with the
+    status bar reading "Ready" instead of "Align:" -- the 3D viewer's late "ready" signal overwrote
+    the message. It passes on its own in the snapshot (2/2) and in every working-tree full run. Not
+    yet determined whether the threaded loads make it likelier; a same-load comparison was abandoned
+    because the development machine (4 cores, little free RAM) could not run six Qt processes in
+    parallel. Run the suite in CI (clean environment, more headroom) to settle it.
   - New coverage: `tests/test_ui_namd_export.py`, `tests/test_repo_hygiene.py`
     (no licensed file tracked), and `test_hpc.py`'s
     `test_namd_export_and_fep_script_gating`.

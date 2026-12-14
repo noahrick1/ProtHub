@@ -58,6 +58,7 @@ from prothub.builds.gromacsprep import mdp as GMDP
 from prothub.core.assembly import Assembly, Component
 from prothub.core.hpc_project import StageSpec, validate_project
 from prothub.viewer.representations import RepEntry
+from prothub.ui.background import run_blocking
 
 
 def _job_kind_options():
@@ -471,12 +472,8 @@ class HpcController:
                 QMessageBox.warning(self.win, "Jobs", "A local run is already in progress.")
                 return
 
-            QApplication.setOverrideCursor(Qt.WaitCursor)
-            QApplication.processEvents()
-            try:
-                stage_res = HE.stage_project(project, target, dest, job_kind=job_kind)
-            finally:
-                QApplication.restoreOverrideCursor()
+            stage_res = run_blocking(self.win, HE.stage_project, project, target, dest, job_kind=job_kind,
+                    label="Preparing the job folder…")
             if not stage_res.ok:
                 QMessageBox.critical(self.win, "Run failed", stage_res.error)
                 self.jobs_panel.append_log(f"Run failed: {stage_res.error}")
@@ -513,26 +510,24 @@ class HpcController:
             QMessageBox.warning(self.win, "Jobs", "Connect to the resource first.")
             return
         remote_dir = posixpath.join(target.work_dir, name)
-        existing = HPC.list_remote_dir(client, remote_dir)
+        existing = run_blocking(self.win, HPC.list_remote_dir, client, remote_dir,
+                                label="Checking the remote folder…")
         if existing.ok and existing.entries:
             if QMessageBox.question(self.win, "Jobs",
                     f"{remote_dir} is not empty. Overwrite its contents?") != QMessageBox.Yes:
                 return
 
         tmp = Path(tempfile.mkdtemp(prefix="prothub_run_"))
-        QApplication.setOverrideCursor(Qt.WaitCursor)
-        QApplication.processEvents()
-        try:
+
+        def _stage_push_submit():
+            # Stops at the first failure; the dialogs for it are shown below,
+            # on the UI thread.
             stage_res = HE.stage_project(project, target, tmp, job_kind=job_kind)
             if not stage_res.ok:
-                QMessageBox.critical(self.win, "Run failed", stage_res.error)
-                self.jobs_panel.append_log(f"Run failed: {stage_res.error}")
-                return
+                return stage_res, None, None
             push_res = HPC.push_directory(client, tmp, remote_dir)
             if not push_res.ok:
-                QMessageBox.critical(self.win, "Push failed", push_res.error)
-                self.jobs_panel.append_log(f"Push failed: {push_res.error}")
-                return
+                return stage_res, push_res, None
             # .relative_to(tmp), not .name -- same reasoning as the local
             # branch above: push_directory() preserves relative structure,
             # so the pushed script's path relative to remote_dir is exactly
@@ -540,15 +535,29 @@ class HpcController:
             submit_res = HPC.submit_job(
                 client, remote_dir, str(stage_res.cluster_script_path.relative_to(tmp)),
                 str(stage_res.workflow_path.relative_to(tmp)))
+            return stage_res, push_res, submit_res
+
+        try:
+            stage_res, push_res, submit_res = run_blocking(
+                self.win, _stage_push_submit, label="Pushing the job to the cluster…")
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
-            QApplication.restoreOverrideCursor()
 
+        if not stage_res.ok:
+            QMessageBox.critical(self.win, "Run failed", stage_res.error)
+            self.jobs_panel.append_log(f"Run failed: {stage_res.error}")
+            return
+        if not push_res.ok:
+            QMessageBox.critical(self.win, "Push failed", push_res.error)
+            self.jobs_panel.append_log(f"Push failed: {push_res.error}")
+            return
         if not submit_res.ok:
             QMessageBox.critical(self.win, "Submit failed", submit_res.error)
             self.jobs_panel.append_log(f"Submit failed: {submit_res.error}")
             return
-        HPC.write_remote_text(client, posixpath.join(remote_dir, ".prothub_job_id"), submit_res.job_id)
+        run_blocking(self.win, HPC.write_remote_text, client,
+                     posixpath.join(remote_dir, ".prothub_job_id"), submit_res.job_id,
+                     label="Recording the job ID…")
         self.jobs_panel.append_log(
             f"Pushed {push_res.n_files} file(s) and submitted batch job {submit_res.job_id} to "
             f"{target.host_alias}:{remote_dir}")
@@ -639,14 +648,13 @@ class HpcController:
             return
 
         out_path = self._boltz2_template_dir() / "template.cif"
-        QApplication.setOverrideCursor(Qt.WaitCursor)
-        error = ""
-        try:
-            io_cif.write_cif(mda.Merge(polymer), out_path)
-        except Exception as exc:
-            error = str(exc)
-        finally:
-            QApplication.restoreOverrideCursor()
+        def _write_template() -> str:
+            try:
+                io_cif.write_cif(mda.Merge(polymer), out_path)
+            except Exception as exc:
+                return str(exc)
+            return ""
+        error = run_blocking(self.win, _write_template, label="Exporting the template…")
         if error:
             QMessageBox.critical(self.win, "Export failed",
                                  f"Could not write the mmCIF template:\n{error}")
@@ -743,16 +751,13 @@ class HpcController:
         if artifact.kind == "psf":
             box_dims = HW.box_dims_from_universe(comp.universe, padding=10.0)
 
-        QApplication.setOverrideCursor(Qt.WaitCursor)
-        QApplication.processEvents()
         try:
-            res = GBK.prepare_gromacs_input(
+            res = run_blocking(
+                self.win, GBK.prepare_gromacs_input,
                 artifact, bundle.bundle_dir(), stages=stages, box_dims=box_dims,
-                universe=comp.universe)
+                universe=comp.universe, label="Converting to GROMACS input…")
         except Exception as exc:    # backend promises not to raise; belt-and-braces
             res = GBK.GromacsPrepResult(False, error=str(exc))
-        finally:
-            QApplication.restoreOverrideCursor()
 
         if not res.ok:
             QMessageBox.critical(self.win, "GROMACS input failed", res.error)
@@ -805,12 +810,8 @@ class HpcController:
                     f"{dest} is not empty. Overwrite its contents?") != QMessageBox.Yes:
                 return
 
-        QApplication.setOverrideCursor(Qt.WaitCursor)
-        QApplication.processEvents()
-        try:
-            res = HE.stage_project(project, target, dest, job_kind="namd")
-        finally:
-            QApplication.restoreOverrideCursor()
+        res = run_blocking(self.win, HE.stage_project, project, target, dest, job_kind="namd",
+                label="Preparing the job folder…")
         if not res.ok:
             QMessageBox.critical(self.win, "Export failed", res.error)
             self.jobs_panel.append_log(f"Export failed: {res.error}")
@@ -823,6 +824,14 @@ class HpcController:
     def _on_run_namd_job(self) -> None:
         """NAMD's own validate+run step -- the multi-stage structure/
         parameter/box/stage config already held on self.ctx._job_project."""
+        if not NJ.image_configured():
+            QMessageBox.information(
+                self.win, "Jobs",
+                "ProtHub does not ship a NAMD container image, because NAMD is licensed "
+                "software.\n\nUse \"Export folder…\" to write the prepared simulation folder "
+                "and run it with your own NAMD, or build containers/namd/ yourself and set "
+                "PROTHUB_NAMD_IMAGE to its reference.")
+            return
         project, kind = self._build_current_project()
         problems = validate_project(project)
         if problems:
@@ -852,12 +861,8 @@ class HpcController:
             if existing is not None and existing["proc"].poll() is None:
                 QMessageBox.warning(self.win, "Jobs", f"A pull for {kind.label} is already in progress.")
                 return
-            QApplication.setOverrideCursor(Qt.WaitCursor)
-            QApplication.processEvents()
-            try:
-                res = IP.local_submit(target, image_ref)
-            finally:
-                QApplication.restoreOverrideCursor()
+            res = run_blocking(self.win, IP.local_submit, target, image_ref,
+                    label="Starting the image pull…")
             if not res.ok:
                 QMessageBox.critical(self.win, "Pull failed", res.error)
                 return
@@ -873,12 +878,8 @@ class HpcController:
         if client is None:
             QMessageBox.warning(self.win, "Jobs", "Connect to the resource first.")
             return
-        QApplication.setOverrideCursor(Qt.WaitCursor)
-        QApplication.processEvents()
-        try:
-            res = IP.remote_submit(client, target, image_ref)
-        finally:
-            QApplication.restoreOverrideCursor()
+        res = run_blocking(self.win, IP.remote_submit, client, target, image_ref,
+                label="Starting the image pull…")
         if not res.ok:
             QMessageBox.critical(self.win, "Pull failed", res.error)
             return
@@ -937,7 +938,8 @@ class HpcController:
         if client is None:
             QMessageBox.warning(self.win, "Jobs", "Connect to the resource first.")
             return
-        status = IP.remote_status(client, target, image_ref)
+        status = run_blocking(self.win, IP.remote_status, client, target, image_ref,
+                              label="Checking the image status…")
         if not status.ok:
             self.jobs_panel.set_container_status(key, f"status check failed: {status.error}")
             return
@@ -1010,13 +1012,16 @@ class HpcController:
             return
 
         if target.is_local:
-            status = JS.local_job_status(Path(target.work_dir) / name)
+            status = run_blocking(self.win, JS.local_job_status, Path(target.work_dir) / name,
+                                  label="Reading the job status…")
         else:
             client = self.jobs_panel.resource_client()
             if client is None:
                 self.jobs_panel.set_stage_log(None, "")
                 return
-            status = JS.remote_job_status(client, posixpath.join(target.work_dir, name))
+            status = run_blocking(self.win, JS.remote_job_status, client,
+                                  posixpath.join(target.work_dir, name),
+                                  label="Reading the job status…")
 
         if status.state == "unknown":
             self.jobs_panel.set_stage_log(None, "", status.error)
@@ -1029,33 +1034,46 @@ class HpcController:
             self.jobs_panel.set_sim_runs([])
             return
 
-        rows: list = []
-        if target.is_local:
-            base = Path(target.work_dir)
-            if base.exists():
-                for child in sorted(base.iterdir()):
-                    # Dot-prefixed = ProtHub's own bookkeeping, not a job --
-                    # image_pull.py's own cache lives at a dot-prefixed
-                    # sibling of real job folders (.prothub_image_cache) for
-                    # exactly this reason.
-                    if child.is_dir() and not child.name.startswith("."):
-                        rows.append((child.name, self._local_job_status_text(child)))
-        else:
+        client = None
+        if not target.is_local:
             client = self.jobs_panel.resource_client()
             if client is None:
                 self.jobs_panel.set_sim_runs([])
                 return
-            listing = HPC.list_remote_dir(client, target.work_dir)
-            if listing.ok:
-                # Resolve every entry's real status up front (not a "refresh
-                # for status" placeholder) -- this runs right after Connect
-                # (via targetChanged), so the list is already accurate on
-                # login instead of needing a manual per-row refresh first.
-                for entry in listing.entries:
-                    if entry.is_dir and not entry.name.startswith("."):
-                        rows.append((entry.name, self._remote_job_status_text(client, target, entry.name)))
+
+        def _gather():
+            # One listing plus several SSH round trips *per entry*: the slowest
+            # thing on this tab by far, so all of it runs on the worker. Only
+            # plain data comes back; the widgets are updated below.
+            rows: list = []
+            error = ""
+            if target.is_local:
+                base = Path(target.work_dir)
+                if base.exists():
+                    for child in sorted(base.iterdir()):
+                        # Dot-prefixed = ProtHub's own bookkeeping, not a job --
+                        # image_pull.py's own cache lives at a dot-prefixed
+                        # sibling of real job folders (.prothub_image_cache) for
+                        # exactly this reason.
+                        if child.is_dir() and not child.name.startswith("."):
+                            rows.append((child.name, self._local_job_status_text(child)))
             else:
-                self.jobs_panel.append_log(f"Could not list simulations: {listing.error}")
+                listing = HPC.list_remote_dir(client, target.work_dir)
+                if listing.ok:
+                    # Resolve every entry's real status up front (not a "refresh
+                    # for status" placeholder) -- this runs right after Connect
+                    # (via targetChanged), so the list is already accurate on
+                    # login instead of needing a manual per-row refresh first.
+                    for entry in listing.entries:
+                        if entry.is_dir and not entry.name.startswith("."):
+                            rows.append((entry.name, self._remote_job_status_text(client, target, entry.name)))
+                else:
+                    error = f"Could not list simulations: {listing.error}"
+            return rows, error
+
+        rows, error = run_blocking(self.win, _gather, label="Reading the simulation list…")
+        if error:
+            self.jobs_panel.append_log(error)
 
         self.jobs_panel.set_sim_runs(rows)
         selected = self.jobs_panel.selected_sim_name()
@@ -1076,7 +1094,8 @@ class HpcController:
         if client is None:
             QMessageBox.warning(self.win, "Jobs", "Connect to the resource first.")
             return
-        status = self._remote_job_status_text(client, target, name)
+        status = run_blocking(self.win, self._remote_job_status_text, client, target, name,
+                              label="Reading the job status…")
         self.jobs_panel.update_sim_status(name, status)
         self.jobs_panel.append_log(f"{name}: {status}")
         self._refresh_stage_log(name)
@@ -1101,12 +1120,8 @@ class HpcController:
             input_dir = PULLED_JOBS_DIR / target.name / name
             input_dir.mkdir(parents=True, exist_ok=True)
             remote_input_dir = posixpath.join(target.work_dir, name, "input")
-            QApplication.setOverrideCursor(Qt.WaitCursor)
-            QApplication.processEvents()
-            try:
-                res = HPC.pull_directory(client, remote_input_dir, input_dir)
-            finally:
-                QApplication.restoreOverrideCursor()
+            res = run_blocking(self.win, HPC.pull_directory, client, remote_input_dir, input_dir,
+                    label="Downloading from the cluster…")
             if not res.ok:
                 QMessageBox.critical(self.win, "Load structure failed", res.error)
                 return
@@ -1147,12 +1162,8 @@ class HpcController:
             return
 
         remote_dir = posixpath.join(target.work_dir, name)
-        QApplication.setOverrideCursor(Qt.WaitCursor)
-        QApplication.processEvents()
-        try:
-            res = HPC.pull_directory(client, remote_dir, Path(dest))
-        finally:
-            QApplication.restoreOverrideCursor()
+        res = run_blocking(self.win, HPC.pull_directory, client, remote_dir, Path(dest),
+                label="Downloading from the cluster…")
 
         if not res.ok:
             QMessageBox.critical(self.win, "Pull failed", res.error)
@@ -1262,7 +1273,8 @@ class HpcController:
             if client is None:
                 QMessageBox.warning(self.win, "Jobs", "Connect to the resource first.")
                 return
-            job = self._remote_job_status(client, target, name)
+            job = run_blocking(self.win, self._remote_job_status, client, target, name,
+                               label="Checking the job…")
             if job is not None and job.ok and not job.is_terminal:
                 QMessageBox.warning(self.win, "Delete simulation",
                     f"'{name}'s job is still {job.state} on the cluster. "
@@ -1274,14 +1286,16 @@ class HpcController:
             if QMessageBox.question(self.win, "Delete simulation",
                     f"Permanently delete {target.host_alias}:{remote_dir}?") != QMessageBox.Yes:
                 return
-            res = HPC.delete_remote_dir(client, remote_dir)
+            res = run_blocking(self.win, HPC.delete_remote_dir, client, remote_dir,
+                               label="Deleting the remote folder…")
             if not res.ok and "not empty" in res.error.lower():
                 # a job that just finished can leave NFS "silly-rename"
                 # .nfsXXXX files behind from handles NAMD had open on the
                 # compute node; those clear once the process's file
                 # descriptors close, often within moments, so retrying once
                 # commonly succeeds without bothering the user for it.
-                res = HPC.delete_remote_dir(client, remote_dir)
+                res = run_blocking(self.win, HPC.delete_remote_dir, client, remote_dir,
+                                   label="Deleting the remote folder…")
             if not res.ok:
                 QMessageBox.critical(self.win, "Delete failed",
                     res.error + "\n\nIf this simulation's job only just "
@@ -1302,8 +1316,16 @@ class HpcController:
             if new_text:
                 self.jobs_panel.append_log(new_text.rstrip("\n"))
 
-        if self.ctx._job_local_dest is not None:
-            self._refresh_stage_log(self.ctx._job_local_dest.name)
+        dest = self.ctx._job_local_dest
+        if dest is not None:
+            # Only refresh the stage display when it is showing this local run. With a
+            # remote simulation (or another run) selected, refreshing it here would
+            # overwrite that selection's stage with the local run's, which is unknown
+            # under a different target.
+            target = self.jobs_panel.current_cluster_target()
+            if (target is not None and target.is_local
+                    and self.jobs_panel.selected_sim_name() in ("", dest.name)):
+                self._refresh_stage_log(dest.name)
 
         proc = self.ctx._job_local_proc
         if proc is not None and proc.poll() is not None:
@@ -1312,5 +1334,9 @@ class HpcController:
             status = "completed" if code == 0 else f"exited with code {code}"
             self.jobs_panel.append_log(f"Local run {status}.")
             self.win.statusBar().showMessage(f"Local NAMD run {status}.")
-            self._on_refresh_sim_list()
+            # The run's own list is the local target's; with a remote target shown,
+            # refreshing it would only trigger a pointless round of SSH calls.
+            target = self.jobs_panel.current_cluster_target()
+            if target is not None and target.is_local:
+                self._on_refresh_sim_list()
 
