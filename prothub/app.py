@@ -3,7 +3,7 @@
 Launched by ``run.sh``, the ``prothub`` command, and the desktop icon -- all of
 which just pick an interpreter and run this. Every environment tweak lives here
 or in :mod:`prothub.viewer_boot` so no launcher can forget it (DEVELOPMENT_NOTES
-§4). ``prothub --doctor`` prints the resolved runtime and exits.
+§4). ``prothub --doctor`` prints the resolved runtime and exits; ``prothub --version`` prints the version.
 """
 from __future__ import annotations
 
@@ -45,6 +45,15 @@ viewer_boot.apply_chromium_flags()
 # Chromium-version change that breaks it again degrades to a working (if
 # slower) viewer instead of a silently blank one. No-op in "safe" mode.
 viewer_boot.install_compositor_failure_watchdog()
+
+if "--version" in sys.argv or "-V" in sys.argv:
+    from importlib.metadata import PackageNotFoundError, version
+    try:
+        _v = version("prothub")
+    except PackageNotFoundError:
+        _v = "unknown (not installed as a package)"
+    print(f"ProtHub {_v}")
+    sys.exit(0)
 
 if "--doctor" in sys.argv:
     from prothub import diagnostics

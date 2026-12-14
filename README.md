@@ -1,244 +1,172 @@
-# ProtHub
+<p align="center">
+  <img src="prothub/resources/icon.svg" alt="ProtHub" width="96">
+</p>
 
-ProtHub is a desktop app for preparing protein structures for computational
-biology and drug design — molecular dynamics, docking, and the pipelines
-built on top of them. Load one or more PDB structures, clean them up, and
-take them all the way to whatever a downstream tool needs, without leaving
-the app or hand-editing scripts.
+<h1 align="center">ProtHub</h1>
 
-Today that means a simulation-ready system for the **CHARMM** or **AMBER**
-force field, input files for **GROMACS** and **NAMD**, or a receptor/ligand
-PDBQT for **AutoDock Vina** docking (via Meeko) — more force fields and
-pipelines are on the way; `docs/DEVELOPMENT_NOTES.md` records the design
-rationale and how each piece got built.
+<p align="center">
+  <b>Take a protein structure from "just downloaded" to "ready to simulate or dock" — in one desktop app.</b>
+</p>
 
-> **Status: first public release.** It is research software under active
-> development. See [Status and limitations](#status-and-limitations) for what
-> is and isn't verified.
+<p align="center">
+  <a href="https://github.com/noahrick1/ProtHub/actions/workflows/tests.yml"><img alt="Tests" src="https://github.com/noahrick1/ProtHub/actions/workflows/tests.yml/badge.svg"></a>
+  <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-blue"></a>
+  <img alt="Python 3.12" src="https://img.shields.io/badge/python-3.12-blue">
+  <img alt="Platform: Linux" src="https://img.shields.io/badge/platform-linux-lightgrey">
+</p>
 
-It's built around one idea: everything you load goes into a single editable
-model, every edit is undoable, and the final PSF is always regenerated from
-that current model — so it never depends on the order you loaded things in,
-and you're never stuck with a mistake you can't take back.
+<!-- Add a screenshot: save it as docs/images/overview.png, then delete these comment markers.
+<p align="center">
+  <img src="docs/images/overview.png" alt="ProtHub main window: structure list, 3D viewer and the System building tab" width="900">
+</p>
+-->
 
-## Quick install
+ProtHub loads one or more structures, lets you clean and repair them, then builds
+exactly what a downstream tool needs: a **CHARMM** or **AMBER** system, input files
+for **GROMACS**, a prepared **NAMD** simulation folder, or receptor/ligand files for
+**AutoDock Vina** docking. You never leave the app or hand-edit a script.
+
+- **One editable model.** Everything you load lives in a single model. Every edit is
+  undoable, and the final topology is always rebuilt from the *current* model, so it
+  never depends on the order you did things in.
+- **It tells you what's wrong before you commit.** Net charge, unparameterized
+  residues, clashes, missing atoms and protonation conflicts are reported up front.
+- **See what you're doing.** An interactive 3D viewer is built in, with click-to-inspect
+  atoms and live clash highlighting.
+
+> **Status: first public release.** Research software, under active development.
+> [What is and isn't verified](#status-and-limitations) is listed below.
+
+## Quick start
 
 ```bash
-./install.sh
+git clone https://github.com/noahrick1/ProtHub.git
+cd ProtHub
+./install.sh        # needs conda or mamba; sets up the `prothub` command and a menu entry
+prothub
 ```
 
-That's the whole stack except VMD, which is proprietary and which you
-install yourself (see [VMD.md](VMD.md)) — one command creates the `prothub`
-conda environment and sets things up so `prothub` works as a plain terminal
-command and shows up in your application menu with an icon. See
-[Installation](#installation) below for what it needs on your system and
-the pip-only alternative.
+Linux is the supported platform (developed on Ubuntu/GNOME). VMD is optional and is **not**
+installed for you — see [what needs it](#what-works-without-vmd).
 
-## What you can do with it
+### Your first five minutes
 
-- **Load and edit structures.** Open any number of PDB files at once, merge
-  them (no external TopoTools step), delete/keep-only by selection, apply
-  quick presets (strip waters/ions/hydrogens, resolve alternate locations,
-  drop duplicate atoms), transform (translate/rotate/nudge, or center a
-  structure at the origin) — all undoable.
-- **Select anything.** Named selections in MDAnalysis's selection language,
-  combinable with union/intersection/difference across structures, with a
-  built-in syntax reference. Selections drive representations, deletion, and
-  alignment.
-- **Align structures.** Kabsch/SVD superposition of a mobile selection onto a
-  reference, either atom-for-atom (equal counts) or by sequence — the latter
-  aligns a mutant against wildtype, or two different constructs, by matching
-  residues first (Needleman-Wunsch) and fitting on the corresponding atoms,
-  with outlier rejection for flexible loops.
-- **Fix structural issues.** Detect steric clashes (VDW-overlap, with the
-  right 1-2/1-3/1-4/disulfide exclusions) and relax them locally with a short
-  AMBER minimization; fill missing-residue gaps; revert engineered mutations
-  (parsed straight from the PDB's own `SEQADV` records) back to wildtype.
-- **Prepare for simulation.** Protonate at a given pH (PropKa), resolve
-  disulfide bridges and metal coordination, and generate a CHARMM PSF (VMD's
-  psfgen, or a VMD-free OpenMM backend) from the CHARMM36 topology pool — which
-  is downloaded on first use from the MacKerell lab, not bundled — plus your
-  own `.rtf`/`.str` drop-ins, or an AMBER prmtop/inpcrd via AmberTools. It
-  reports net charge and flags anything unparameterized before you commit to
-  it.
-- **Prepare simulation input.** Convert a built CHARMM or AMBER system into
-  GROMACS `.top`/`.gro` plus one `.mdp` per stage, or export a prepared
-  **NAMD** simulation folder (stage scripts, inputs, parameters, a Slurm
-  script) for your own NAMD installation.
-- **Prepare for docking.** Write a receptor PDBQT straight from your
-  simulation-ready, protonated structure, or a flexible ligand PDBQT with its
-  full rotatable-bond tree — both via Meeko.
-- **Run jobs on HPC.** Stage a GROMACS or Boltz-2 job (or any container
-  image), push it to a SLURM cluster over SSH or run it locally, monitor it
-  from inside the app, and pull results back — or attach and scrub a finished
-  trajectory (DCD/XTC/TRR) frame by frame. (Running NAMD itself needs your own
-  NAMD license; see below.)
-- **See what you're doing.** An embedded, fully interactive 3D viewer (NGL)
-  with per-structure representations, click-to-inspect atoms, live clash
-  highlighting, and a periodic-box overlay — including a one-click "focus
-  view" on any loaded structure.
+1. **Load** a structure: **Open…** (it starts in the bundled `prothub/examples/` folder; try
+   `3PTB.pdb`, trypsin with a bound benzamidine) or **Load from PDB ID…**. **Recent…**
+   reopens earlier files.
+2. **Clean up and repair** (*Modeling* tab): strip waters and ions, resolve alternate
+   locations, check for clashes, fill missing residues, revert engineered mutations.
+3. **Build the system** (*System building* tab): check protonation (PropKa), disulfides and
+   metals, then build for **AMBER**, **CHARMM** (needs VMD) or **Vina docking**.
+4. **Solvate and neutralize** with the Waterbox section.
+5. **Hand off** (*Jobs* tab): prepare **GROMACS** input and run it locally or on a SLURM
+   cluster, or export a **NAMD** simulation folder.
 
-## Requirements
+## What it does
 
-ProtHub itself is Python + Qt (PySide6). A few pieces of the workflow need
-external tools — the app tells you what's missing and disables just the
-affected button rather than failing outright, so you don't need everything
-below to get started.
-
-| Needed for | Tool |
+| Stage | What you can do |
 |---|---|
-| Everything | Python 3, PySide6, MDAnalysis, RDKit, NumPy |
-| PSF generation via psfgen (optional) | [VMD](https://www.ks.uiuc.edu/Research/vmd/) — proprietary, install it yourself, see [VMD.md](VMD.md) |
-| AMBER build target | [AmberTools](https://ambermd.org/AmberTools.php) (`tleap`, `antechamber`) |
-| Water-box solvation | [GROMACS](https://www.gromacs.org/) (`gmx solvate`) |
-| Clash repair, mutation revert, protonation-conflict resolution | [OpenMM](https://openmm.org/) + PDBFixer |
-| pH-based protonation | [PropKa](https://github.com/jensengroup/propka) |
-| Receptor/ligand PDBQT for docking | [Meeko](https://github.com/forlilab/Meeko) (+ [OpenBabel](https://openbabel.org/) recommended) |
-| HPC/SLURM simulation runs | `paramiko` (SSH) |
+| **Load and edit** | Open any number of structures (PDB, mmCIF), merge, delete or keep by selection, strip waters/ions/hydrogens, resolve alternate locations, translate/rotate/center. All undoable. |
+| **Select and align** | Named selections in MDAnalysis syntax, combinable across structures. Superpose by atoms or by sequence (mutant vs. wild type, different constructs), with outlier rejection. |
+| **Repair** | Detect steric clashes and relax them locally, fill missing-residue gaps (ProMod3), revert engineered mutations from the PDB's own `SEQADV`, find buried water sites, embed in a membrane. |
+| **Build a system** | Protonate at a given pH, resolve disulfides and metals, build a CHARMM PSF or an AMBER prmtop/inpcrd, parameterize ligands, solvate and neutralize. |
+| **Prepare input** | GROMACS `.top`/`.gro` plus one `.mdp` per stage; a NAMD simulation folder for your own NAMD; receptor and ligand PDBQT for Vina (via Meeko). |
+| **Run jobs** | Stage a GROMACS or Boltz-2 job (or any container image), push it to a SLURM cluster over SSH or run it locally, monitor it, pull results back. |
+| **Analyze** | Normal-mode flexibility (ANM), conformer ensembles, 2D protein–ligand interaction diagrams, trajectory playback (DCD/XTC/TRR). |
 
-Everything above except VMD is open source (MIT/BSD/LGPL/Apache/GPL) and is
-installed for you by `install.sh`. **VMD and NAMD are proprietary
-(University of Illinois, non-commercial) and ProtHub neither installs nor
-ships either one.** VMD is optional (see [VMD.md](VMD.md)); NAMD is only needed
-if you want to run the exported simulation folder, with your own license.
+### What works without VMD
 
-## Installation
+VMD is proprietary (University of Illinois, non-commercial), so ProtHub never installs or ships
+it — see [VMD.md](VMD.md). **Without it you can still** build with AMBER, prepare GROMACS input
+from an AMBER build, dock, repair and analyze structures, and solvate. **With it** you also get
+the CHARMM build, and with that GROMACS input from CHARMM and the NAMD folder export.
 
-**Recommended:**
+## Install in detail
 
-```bash
-./install.sh
-```
+<details>
+<summary><b>What <code>install.sh</code> does, and the pip-only alternative</b></summary>
 
-Requires `conda` or `mamba` on `PATH`. This one script does everything: it
-creates (or, on re-run, updates) the `prothub` conda environment from
-`environment.yml` — Python, PySide6, RDKit, OpenMM, PDBFixer, MDAnalysis,
-and the rest (not VMD) — sets up a second, separate `prothub-promod3`
-environment for the optional ProMod3 gap-fill backend (it genuinely can't
-share the main environment — see `environment.yml`'s own comment, or
-`docs/DEVELOPMENT_NOTES.md`'s Phase 6b, for why; `--skip-promod3` skips this one
-step if you don't want the extra ~640MB download), then sets up
-`~/.local/bin/prothub` so plain `prothub` works in any terminal without
-activating the environment first, and adds ProtHub to your application
-menu/search with an icon (Linux desktop integration; user-level only, no
-`sudo` — see `install.sh` for exactly what it touches).
+Requires `conda` or `mamba` on `PATH`. The script creates (or, on re-run, updates) the
+`prothub` conda environment from `environment.yml`, sets up a separate `prothub-promod3`
+environment for the optional ProMod3 gap-fill backend (`--skip-promod3` skips that ~640 MB
+step; it cannot share the main environment, see `environment.yml`), then installs
+`~/.local/bin/prothub` and a menu entry with an icon. It touches only your home directory
+and needs no `sudo`.
 
-**Alternative — pip-only**, if you'd rather use a plain venv and are willing
-to source PySide6/RDKit/OpenMM/PDBFixer yourself (and VMD, if you want it) (they don't all
-wheel reliably via pip on every platform, so they're deliberately left out
-of `pyproject.toml`'s dependency list). This path skips the `prothub` command
-and desktop icon — start the app with `./run.sh` instead:
+**pip-only**, if you prefer a plain venv and will source PySide6, RDKit, OpenMM and PDBFixer
+yourself (they do not wheel reliably on every platform, so `pyproject.toml` leaves them out):
 
 ```bash
 python -m venv .venv
 .venv/bin/pip install -e .
-# then install PySide6, RDKit, OpenMM, PDBFixer by whatever means works on
-# your platform; VMD optionally, per VMD.md
+# then install PySide6, RDKit, OpenMM, PDBFixer by whatever means works on your platform
 ```
 
-## Running
+Start with `./run.sh` on this path. `PROTHUB_PYTHON=/path/to/python ./run.sh` overrides the
+interpreter.
 
-After `./install.sh`, start ProtHub by running `prothub` in a terminal, or from
-your application menu/search. `./run.sh` does the same thing — it runs the conda
-`prothub` environment when one exists (so it matches the `prothub` launcher and
-the icon exactly), and only falls back to a pip-only `.venv`. Override the
-interpreter with `PROTHUB_PYTHON=/path/to/python ./run.sh`.
+</details>
 
-`prothub --doctor` prints the resolved runtime (interpreter, Qt/Chromium
-version, external tool paths, settings) — useful in a bug report; a condensed
-`[prothub] …` line also prints on every launch.
+<details>
+<summary><b>External tools and what needs them</b></summary>
 
-### Settings
+The app tells you what is missing and disables only the affected button.
 
-The toolbar's **Settings…** button (or `Ctrl+,`) opens a preferences dialog:
-external tool paths (VMD, Open Babel, AmberTools, ProMod3), a scratch directory,
-window-layout restore, the UI font size, the 3D render mode, and every algorithm
-parameter ProtHub uses (bond/clash tolerances, burial radii, minimizer and NMA
-defaults, …).
+| Needed for | Tool |
+|---|---|
+| Everything | Python 3.12, PySide6, MDAnalysis, RDKit, NumPy |
+| CHARMM build | [VMD](https://www.ks.uiuc.edu/Research/vmd/) (psfgen), optional, install it yourself |
+| AMBER build and ligand parameters | [AmberTools](https://ambermd.org/AmberTools.php) (`tleap`, `antechamber`) |
+| Solvation | [GROMACS](https://www.gromacs.org/) (`gmx solvate`) |
+| Clash repair, mutation revert | [OpenMM](https://openmm.org/) + PDBFixer |
+| pH-based protonation | [PropKa](https://github.com/jensengroup/propka) |
+| Docking input | [Meeko](https://github.com/forlilab/Meeko) (+ [OpenBabel](https://openbabel.org/)) |
+| Cluster runs | `paramiko` (SSH) |
 
-If QtWebEngine fails to create a GL context on your machine:
+Everything except VMD is open source and installed by `install.sh`. VMD and NAMD are
+proprietary and are never installed or shipped by ProtHub. The CHARMM36 force-field files are
+downloaded on first use from the MacKerell lab and are not part of this repository.
 
-```bash
-QTWEBENGINE_CHROMIUM_FLAGS="--no-sandbox" prothub
-```
+</details>
 
-The 3D viewer defaults to a conservative "safe" render mode (software
-compositing) — it always paints, but rotation is less smooth. If your machine
-handles full GPU compositing (most do), set **Settings → 3D viewer → 3D
-rendering → Fast** and restart. If the 3D pane then comes up blank or black
-(a Mesa/DRM buffer-sharing gap on some Linux setups), switch it back. The
-setting persists; for a one-off, `PROTHUB_VIEWER_MODE=fast prothub`.
+## Troubleshooting
 
-## A typical workflow
-
-1. **Load** your structure(s) — the toolbar has quick-load buttons for the
-   bundled examples, or use **Open…** for your own PDB files.
-2. **Clean up**: delete waters/ions/crystallization additives you don't want,
-   merge multiple chains/structures if needed, and check for clashes.
-3. **Select** the parts you care about and, if working from a mutant or a
-   trimmed construct, **align** it onto a reference.
-4. In **System building**: resolve protonation, disulfides, and metal
-   coordination, then build the system for your force field (CHARMM PSF or
-   AMBER).
-5. From there, go to **Jobs** to prepare GROMACS input and run it locally or
-   on a cluster, or to export a NAMD simulation folder — or, for docking,
-   generate a receptor and/or ligand PDBQT directly from the same prepped
-   structure.
-
-## Testing
-
-```bash
-./tests/run_tests.sh
-```
-
-A headless suite covering the model, selections, and UI wiring end to end.
-Rendering (WebGL) can't run offscreen, so visual behavior is confirmed on a
-real display separately. Checks that need an optional external tool (VMD,
-AmberTools, GROMACS, ...) or the CHARMM36 parameter pool (downloaded on first
-use, not shipped) skip with a message when it is missing, so the suite passes
-on a fresh clone and exercises more once those are installed.
-
-## Project layout
-
-```
-prothub/
-  core/      canonical model, commands+undo, selections, align, clashes,
-             mutations, PDB/mmCIF I/O, HPC job kinds
-  builds/    build targets: charmm/ (PSF), amberff/, gromacsprep/, docking/
-  viewer/    embedded NGL viewer (QtWebEngine) + Python<->JS bridge
-  ui/        PySide6 main window, panels and controllers
-  resources/ ngl.js (vendored), NAMD stage scripts (see NOTICE), user toppar drop-ins
-  examples/  bundled example structures
-```
-
-**Stack:** PySide6 + embedded NGL (viewer) · MDAnalysis/ParmEd + RDKit
-(structure logic) · psfgen or OpenMM (CHARMM PSF) · AmberTools (AMBER) ·
-Meeko (docking prep) · OpenMM (clash repair) · paramiko (HPC).
-
-For the full architecture, design rationale, and milestone-by-milestone
-history, see [DEVELOPMENT_NOTES.md](docs/DEVELOPMENT_NOTES.md).
+- **Something looks wrong?** `prothub --doctor` prints the interpreter, Qt and Chromium
+  versions, tool paths and settings; `prothub --version` prints the version. Include both in a
+  bug report.
+- **The window froze or said "not responding".** ProtHub logs where the UI thread was stuck to
+  `~/.local/state/prothub/ui-stalls.log`. Attach that file to a bug report.
+- **The 3D viewer is blank or fails to start.** Try `QTWEBENGINE_CHROMIUM_FLAGS="--no-sandbox"
+  prothub`. The viewer starts in a conservative "safe" render mode (software compositing);
+  **Settings → 3D viewer → 3D rendering → Fast** enables GPU compositing, and
+  `PROTHUB_VIEWER_MODE=fast prothub` tries it once. If the pane then goes blank, switch back.
+- **Settings** (toolbar **Settings…**, `Ctrl+,`): tool paths, scratch directory, font size,
+  3D render mode and every algorithm tolerance ProtHub uses.
 
 ## Status and limitations
 
-- **GROMACS container image** (`containers/gromacs/`) has not been built or
-  run on a real cluster; the upstream image tags and install layout are
-  unverified. Multi-node MPI is not supported.
-- **AMBER → GROMACS conversion** and the native `pdb2gmx` route are covered
-  by tests that skip when `tleap`/`gmx` are not installed. The `pdb2gmx` route
-  has no UI entry point.
-- **NAMD:** ProtHub does not ship NAMD, a NAMD container image, or the NAMD
-  distribution files its constant-pH and free-energy (FEP) stages source
-  (`fep.tcl`, `namdcph/`, `libpsfgen.so`). *Export folder…* writes a complete
-  simulation folder for your own licensed NAMD; for FEP stages you copy
-  `fep.tcl` from your NAMD distribution into `02_Simulation_Setup/`. To run
-  NAMD jobs through ProtHub, build `containers/namd/` yourself (it needs the
-  NAMD tarballs, which are registration-gated) and set `PROTHUB_NAMD_IMAGE`.
-- **VMD** is optional and user-installed; features that need it are disabled
-  when it is missing.
-- Visual behaviour (3D rendering) is confirmed manually, not in the test suite.
+- **GROMACS container image** (`containers/gromacs/`) has not been built or run on a real
+  cluster; the upstream image tags and layout are unverified. Multi-node MPI is not supported.
+- **AMBER → GROMACS conversion** and the native `pdb2gmx` route are tested only where `tleap` /
+  `gmx` are installed. The `pdb2gmx` route has no UI entry point.
+- **NAMD:** ProtHub ships no NAMD, no NAMD container image, and none of the NAMD distribution
+  files its constant-pH and FEP stages source (`fep.tcl`, `namdcph/`, `libpsfgen.so`).
+  **Export folder…** writes a complete simulation folder for your own licensed NAMD; copy
+  `fep.tcl` from your NAMD distribution into `02_Simulation_Setup/` for FEP stages. To run NAMD
+  jobs through ProtHub, build `containers/namd/` yourself and set `PROTHUB_NAMD_IMAGE`.
+- **Layout:** with a font wider than the design font, a few tool panels overflow horizontally at
+  their minimum width.
+- 3D rendering cannot run in the headless test suite and is checked by hand.
+
+## Documentation
+
+- [`docs/`](docs/README.md): design notes, the milestone log, and write-ups of the implicit
+  membrane, buried hydration and normal-mode features.
+- [`VMD.md`](VMD.md): what needs VMD and how to get it. [`NOTICE`](NOTICE): third-party
+  components and the proprietary tools ProtHub does not include.
+- [`CONTRIBUTING.md`](CONTRIBUTING.md) and [`CHANGELOG.md`](CHANGELOG.md).
 
 ## License
 
-ProtHub is licensed under the [Apache License 2.0](LICENSE). Third-party
-components bundled with it, and the proprietary tools it can call but does not
-include, are listed in [NOTICE](NOTICE).
+Apache License 2.0, see [LICENSE](LICENSE). Third-party components bundled with ProtHub, and the
+proprietary tools it can call but does not include, are listed in [NOTICE](NOTICE).

@@ -1,0 +1,34 @@
+name: Bug report
+description: Something does not work as expected
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: If you can, include the structure (PDB ID or file) and the exact clicks.
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of `prothub --version` and `prothub --doctor`
+      render: text
+    validations:
+      required: true
+  - type: dropdown
+    id: session
+    attributes:
+      label: Desktop session
+      options: [Wayland, X11, Not sure]
+  - type: textarea
+    id: stalls
+    attributes:
+      label: UI freeze log (only if the window froze or said "not responding")
+      description: Paste the relevant part of `~/.local/state/prothub/ui-stalls.log`.
+      render: text

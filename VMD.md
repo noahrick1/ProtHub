@@ -100,11 +100,18 @@ If you obtain VMD through a package manager such as conda-forge, the same
 license applies to you — that is your own install, not something ProtHub does
 on your behalf.
 
-**What stops working without VMD:** only the VMD/psfgen-based CHARMM PSF build
-(`prothub/builds/charmm/psfbuilder.py`) and two offline membrane-preparation
-tools. Everything else, including the VMD-free OpenMM PSF backend, AMBER and
-GROMACS preparation, docking, and structure repair, runs without it. The
-affected buttons are disabled with a message pointing back here.
+**What stops working without VMD:** the CHARMM PSF build (the app builds CHARMM
+systems with psfgen, `prothub/builds/charmm/psfbuilder.py`) and two offline
+membrane-preparation tools. Anything that starts from a CHARMM PSF -- GROMACS
+input from a CHARMM build, the NAMD folder export -- therefore needs a PSF made
+elsewhere (attach one with the Structures list's "Attach PSF…") or VMD.
+
+**What works without VMD:** the AMBER build target (AmberTools' `tleap`) and
+GROMACS input prepared from it, docking (Vina/Meeko), structure repair, solvation
+and ionization, alignment, normal-mode analysis, and the 3D viewer. (An OpenMM
+based PSF writer exists in the code, `prothub/builds/charmm/openmm_psf.py`, but
+the app does not currently offer it as an option.) The affected buttons are
+disabled with a message pointing back here.
 
 ## A note on version
 

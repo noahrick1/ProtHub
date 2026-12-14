@@ -5067,6 +5067,14 @@ Chronological, oldest first. Each `M<n>` entry records what changed and why; sou
     minimum width with a wider font (DejaVu Sans: Jobs by ~41 px), and with the *real stylesheet*
     applied even on Noto Sans the System-building tab overflows by ~10 px -- the layout test does
     not apply the theme, so it does not see this.
+  - **Repository presentation:** README rebuilt around a pitch, a "first five minutes" tour, a stage table, folded
+    install/requirements details and a troubleshooting section (screenshot slot left commented until images exist);
+    added `CONTRIBUTING.md`, issue forms and a PR template, `CHANGELOG.md`, a `docs/README.md` index, GitHub topics,
+    and `prothub --version` (`tests/test_cli.py`). **Correction:** earlier notes and `VMD.md` said a "VMD-free
+    OpenMM PSF backend" is available. It exists in code (`builds/charmm/openmm_psf.py`) but the UI hardcodes
+    psfgen (`system_build_controller`: `backend=BK.PSFGEN`; BACKLOG, M37), so the **CHARMM build in the app needs
+    VMD**; without VMD the AMBER build, GROMACS input from it, docking, repair and analysis still work. The README's
+    old "quick-load buttons for the bundled examples" did not exist either (`load_example` is only called by tests).
   - New coverage: `tests/test_ui_namd_export.py`, `tests/test_repo_hygiene.py`
     (no licensed file tracked), and `test_hpc.py`'s
     `test_namd_export_and_fep_script_gating`.
