@@ -1,0 +1,113 @@
+# Reproduces the ProtHub stack from a clean machine. VMD is deliberately NOT
+# part of it: it is proprietary (UIUC, non-commercial license), so you obtain
+# it yourself -- see VMD.md. ProtHub runs without it and disables only the
+# buttons that need it.
+#
+# Normally you don't invoke this file directly -- run `./install.sh` from
+# the repo root instead: it creates (or updates) this environment AND sets
+# up the `prothub` terminal command and desktop icon in one step. This file is
+# what it uses to do so; `conda env create -f environment.yml` still works
+# standalone if you just want the environment itself.
+#
+# Every package here comes from conda-forge. Most
+# versions are pinned to what this project is actually developed and tested
+# against; `python` and `rdkit` are left unpinned because their exact-patch
+# builds don't stay mutually solvable as conda-forge's own builds move --
+# letting the solver pick them avoids that recurring break. `nodefaults`
+# matters here too: without it, a `~/.condarc` that still lists the
+# `defaults` channel (common on plain Anaconda installs) gets merged in
+# alongside conda-forge, and mixing the two channels' builds is its own
+# separate way to make this unsolvable.
+#
+# `pyside6` is installed **from PyPI** (see the pip section), not conda-forge.
+# conda-forge only keeps recent qt6-webengine builds, and recent ones bundle a
+# Chromium whose Linux GPU-compositing path fails on at least one real,
+# affected machine here: full compositing ("fast" render mode) produces a
+# blank 3D pane (no axes), logging "Compositor returned null texture" /
+# "Backend texture is not a Vulkan texture" in a loop. Confirmed directly,
+# with screenshots of the actual viewer page, not just absence of a crash:
+# Chromium 130 (pyside6 6.9.2) hits this; Chromium 122 (6.8.0.2, pinned below)
+# and Chromium 108 (6.5.3) do not. Also confirmed: this isn't simply a GPU-age
+# or driver-age signal -- the failure on 130 reproduced identically regardless
+# of which GPU rendered (integrated or discrete) or which display protocol
+# was in use, and no Vulkan/ANGLE/Skia Chromium flag changed it, so it's a
+# genuine Chromium-version regression somewhere between 122 and 130, not a
+# property of the hardware. `prothub/viewer_boot.py::install_compositor_
+# failure_watchdog` is the safety net for whichever machine/Chromium
+# combination this next affects: it falls back to software compositing
+# automatically if full compositing still fails. conda's `qt6-main` stays,
+# for the X11/GL client libraries the PyPI wheel links against;
+# `prothub/viewer_boot.py::configure_qt_paths` points Qt at the wheel's
+# bundled plugins/QtWebEngine so the two don't collide.
+name: prothub
+channels:
+  - conda-forge
+  - nodefaults
+dependencies:
+  # The reference runtime for ./run.sh, the `prothub` launcher, and
+  # ./tests/run_tests.sh alike (DEVELOPMENT_NOTES.md §4). Pinned to one minor
+  # so the solver can't pick 3.13 on one machine and 3.12 on another.
+  - python=3.12.*
+  # qt6-main is here only for its bundled X11/GL/xcb client libraries -- the
+  # PyPI pyside6 wheel (pip section) links them but does not carry them. Its
+  # own Qt libraries go unused (the wheel is self-contained); do not add
+  # qt6-webengine, the wheel brings its own.
+  - qt6-main
+  - mdanalysis=2.10.0
+  - rdkit
+  - openmm=8.3.0
+  - pdbfixer=1.12
+  - parmed=4.3.1
+  - propka=3.5.1
+  - meeko=0.7.1
+  - prolif=2.2.1
+  # mmCIF writer for core/io_cif.py (MDAnalysis reads CIF but can't write it).
+  # prolif already depends on it; pinned like everything else here.
+  - gemmi=0.7.5
+  - openbabel=3.2.1
+  - numpy
+  - scipy
+  - paramiko>=3.4
+  # core/solvate.py's water-box geometry (gmx solvate) -- a plain coordinate
+  # tool, used here purely for its solvent-packing algorithm, no topology or
+  # MD run involved. Nothing about this needs the solute
+  # to already have a force field assigned (see that module's docstring).
+  - gromacs=2026.3
+  # AMBER build target (prothub.amberff): tleap/antechamber/parmchk2/sqm.
+  # AmberTools' own license (GPLv3/LGPLv3) has no non-commercial/registration
+  # restriction -- pinned mainly because this package's conda-forge builds
+  # have had a bumpier history, not for a licensing reason.
+  - ambertools=26.0
+  - pip
+  - pip:
+      # PySide6 from PyPI, not conda-forge -- see the header comment. Pinned
+      # to 6.8.0.2 specifically because it's verified, not assumed, to avoid
+      # the GPU-compositing failure the header comment describes: 6.9.2
+      # (Chromium 130) hits it; 6.8.0.2 (Chromium 122) does not, confirmed
+      # directly against this project's own real viewer page (ngl_host.html)
+      # rendering correctly, axes included, with no Vulkan-compositor
+      # texture failure, on the same machine where 6.9.2 reliably fails.
+      # Still not a guarantee for every machine -- bump only after the same
+      # kind of direct check, not just "no crash on my machine"; the exact
+      # Chromium version where this regresses between 108 (6.5.3, also
+      # verified working) and 130 was not narrowed further than this.
+      # viewer_boot.py's watchdog covers the case where it's wrong somewhere
+      # else anyway, falling back to software compositing automatically.
+      - pyside6==6.8.0.2
+      - -e .
+# The ProMod3 gap-fill backend (core/gapfill_promod3.py, kind="gapfill" key
+# "promod3" -- real, open-source, no-license-registration loop closure, see
+# DEVELOPMENT_PLAN.md Phase 6b) is deliberately NOT a dependency in this
+# file. `promod3`/`openstructure` (bioconda) genuinely conflict with this
+# environment's own qt6-webengine/rdkit resolution -- confirmed by four
+# separate solve attempts, not assumed from one (see gapfill_promod3.py's
+# own module docstring for the full record). It runs as a subprocess against
+# a separate, dedicated environment instead, the same "external tool, shelled
+# out to" posture already taken toward VMD/tleap/antechamber. Create it once,
+# outside this file, if you want that backend:
+#   conda create -n prothub-promod3 -c bioconda -c conda-forge promod3 "openmm=8.5.*"
+# ProtHub finds it by that name automatically (core/toolfind.py::
+# find_sibling_env_python), or via $PROTHUB_PROMOD3_PYTHON if you name it
+# something else. Without it, the "Fill using" picker just lists ProMod3
+# disabled with this same instruction as the reason -- everything else works
+# unaffected.

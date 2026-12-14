@@ -1,0 +1,90 @@
+name: Build container images
+
+# One parameterized workflow, not one per tool (see DEVELOPMENT_PLAN.md's
+# Jobs-tab phase): directory in, image out, pushed to
+# ghcr.io/noahrick1/prothub-<tool>:<tag>. Apptainer/Singularity pulls these
+# OCI images directly (`apptainer exec docker://...`) -- no separate
+# .sif-build step needed here.
+# Manual only: these images are built and pushed on request, never as a side
+# effect of a push. (The GROMACS image in particular has not yet been verified
+# against a real cluster; see containers/gromacs/README.md.)
+on:
+  workflow_dispatch:
+
+jobs:
+  boltz2:
+    # Fully self-contained (MIT-licensed code + weights, see
+    # containers/boltz2/Dockerfile) -- builds and publishes with no extra
+    # input needed.
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v5
+        with:
+          context: containers/boltz2
+          push: true
+          tags: ghcr.io/noahrick1/prothub-boltz2:latest
+
+  gromacs:
+    # Fully self-contained (LGPL-2.1, built from the official public
+    # gromacs/gromacs Docker Hub images -- see containers/gromacs/Dockerfile)
+    # -- builds and publishes with no extra input needed, same as Boltz-2.
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v5
+        with:
+          context: containers/gromacs
+          push: true
+          tags: ghcr.io/noahrick1/prothub-gromacs:latest
+
+  namd:
+    # Disabled on purpose: NAMD's tarballs are registration-gated (see
+    # containers/namd/README.md), so ProtHub publishes no NAMD image. Someone
+    # holding a NAMD license can enable this in their own fork -- fetch both
+    # tarballs into containers/namd/dist/ from a repo/environment secret
+    # before the build-push-action step, then remove the `if: false` guard.
+    # One image, not a matrix -- both binary variants (CPU multicore, CUDA)
+    # are baked into the same image side by side; entrypoint.sh picks which
+    # one to actually run via NAMD_VARIANT (see namd_jobkind.py), so there's
+    # only ever one tag to build/push/pin.
+    if: false
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      # - name: Fetch licensed NAMD tarballs
+      #   run: |
+      #     curl -fsSL "${{ secrets.NAMD_TARBALL_CPU_URL }}" -o containers/namd/dist/NAMD_3.0.3_Linux-x86_64-multicore.tar.gz
+      #     curl -fsSL "${{ secrets.NAMD_TARBALL_CUDA_URL }}" -o containers/namd/dist/NAMD_3.0.3_Linux-x86_64-multicore-CUDA.tar.gz
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v5
+        with:
+          context: containers/namd
+          build-args: |
+            NAMD_TARBALL_CPU=NAMD_3.0.3_Linux-x86_64-multicore.tar.gz
+            NAMD_TARBALL_CUDA=NAMD_3.0.3_Linux-x86_64-multicore-CUDA.tar.gz
+          push: true
+          tags: ghcr.io/noahrick1/prothub-namd:latest

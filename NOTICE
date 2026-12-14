@@ -1,0 +1,46 @@
+ProtHub
+Copyright 2026 The ProtHub authors
+
+ProtHub is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This product includes software and data from third parties:
+
+Included in this repository
+---------------------------
+* NGL Viewer (prothub/resources/ngl.js, a vendored minified build)
+  https://github.com/nglviewer/ngl -- MIT License, Copyright the NGL
+  contributors. The build bundles further permissively licensed JavaScript
+  libraries; see the upstream project for the full list.
+
+* NAMD_AutoConf stage scripts (prothub/resources/namd_engine/02_Simulation_Setup:
+  00_generate_setup.sh, replica.tcl, rest2_remd.tcl, zWalls_tclBC.tcl)
+  https://github.com/JonathanHungerland/NAMD_AutoConf -- MIT License,
+  Copyright (c) 2023 Carl-von-Ossietzky University Oldenburg. The license text
+  is in prothub/resources/namd_engine/LICENSE.
+
+* prothub/resources/toppar/user/BEN.str -- a CHARMM General Force Field (CGenFF)
+  stream file for benzamidine, generated with the CGenFF program
+  (https://cgenff.com). CGenFF is developed by the MacKerell laboratory and
+  SilcsBio.
+
+* Example structures (prothub/examples, tests/system.pdb): coordinate files
+  derived from entries of the RCSB Protein Data Bank (1UBQ, 3PTB, 1MBO, 4MDD,
+  8E9Z), whose data are available under CC0 1.0. CHARMM_lipids.pdb is a small
+  set of lipid coordinates used to demonstrate lipid handling.
+
+Not included, obtained separately under their own licenses
+----------------------------------------------------------
+* VMD and psfgen (University of Illinois, non-commercial license). ProtHub
+  never installs, downloads or redistributes them; see VMD.md.
+* NAMD (University of Illinois, registration-gated, non-commercial license),
+  and the NAMD distribution files its constant-pH and FEP stages source
+  (namdcph/, fep.tcl, libpsfgen.so). ProtHub ships no NAMD binary, container
+  image or distribution file; see README.md ("Status and limitations").
+* The CHARMM36 topology and parameter files (MacKerell laboratory,
+  http://mackerell.umaryland.edu/charmm_ff.shtml) are downloaded on first use
+  and are not redistributed here.
+* Runtime dependencies installed by install.sh from conda-forge/PyPI, each
+  under its own license: PySide6 (LGPL), MDAnalysis (LGPL), ParmEd (LGPL),
+  RDKit (BSD), OpenMM and PDBFixer (MIT/BSD), Meeko (LGPL), ProLIF (Apache-2.0),
+  PropKa (MIT), gemmi (MPL-2.0), paramiko (LGPL), GROMACS (LGPL), AmberTools
+  (GPL/LGPL, called as external programs), and others.

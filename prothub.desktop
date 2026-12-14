@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=ProtHub
+Comment=Prepare molecular structures for MD simulation and docking
+Exec=prothub
+Icon=prothub
+Terminal=false
+Categories=Science;Chemistry;
+StartupNotify=true

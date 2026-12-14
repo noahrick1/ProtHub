@@ -1,0 +1,60 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "prothub"
+version = "0.1.0"
+description = "Desktop app for preparing protein structures for MD simulation (CHARMM, AMBER, GROMACS, NAMD) and docking"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+authors = [{ name = "The ProtHub authors" }]
+keywords = ["molecular dynamics", "structure preparation", "CHARMM", "AMBER", "GROMACS", "docking"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Intended Audience :: Science/Research",
+    "Topic :: Scientific/Engineering :: Chemistry",
+    "Topic :: Scientific/Engineering :: Bio-Informatics",
+]
+requires-python = ">=3.11"
+dependencies = [
+    # PySide6/RDKit/OpenMM/PDBFixer are deliberately NOT listed here -- they
+    # don't reliably wheel on every platform via pip. The supported path is
+    # environment.yml (conda-forge has all of them, VMD included); this
+    # dependency list is for the documented pip-only fallback (see VMD.md
+    # and README.md's "pip-only" section), where those four are installed
+    # separately by whatever means works on your platform.
+    "MDAnalysis==2.10.0",
+    "ParmEd==4.3.1",
+    "propka==3.5.1",
+    "meeko==0.7.1",
+    "prolif==2.2.1",
+    # mmCIF writer (MDAnalysis only reads CIF, not writes) -- core/io_cif.py.
+    # Already pulled in transitively by prolif; listed explicitly now that
+    # it's a direct import. Matches prolif's own lower bound.
+    "gemmi>=0.7.5",
+    "numpy",
+    "scipy",
+    "paramiko>=3.4",
+]
+
+[project.urls]
+Homepage = "https://github.com/noahrick1/ProtHub"
+Issues = "https://github.com/noahrick1/ProtHub/issues"
+
+[project.scripts]
+prothub = "prothub.app:main"
+
+[tool.setuptools.packages.find]
+include = ["prothub*"]
+
+[tool.setuptools.package-data]
+prothub = [
+    "resources/*.js",
+    "resources/*.py",
+    "resources/namd_engine/**/*",
+    "resources/toppar/user/*",
+    "viewer/*.html",
+    "examples/*",
+]

@@ -1,0 +1,591 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <style>
+    /* Pre-JS fallback only -- NGLApp.applyPrefs() sets the real background from
+       the Settings value (tunables key "viewer.background"); keep this literal
+       equal to that key's default. */
+    html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
+                 background: #1a1b1e; }
+    #viewport { width: 100vw; height: 100vh; }
+    #axiswidget { position: absolute; left: 10px; bottom: 10px;
+                  width: 96px; height: 96px; pointer-events: none; }
+    #fatal { color: #b00; font-family: sans-serif; padding: 1em; }
+  </style>
+  <!-- Provided by Qt when a QWebChannel is set on the page -->
+  <script src="qrc:///qtwebchannel/qwebchannel.js"></script>
+  <!-- Vendored NGL (relative to this file: mdprep/viewer/ -> mdprep/resources/) -->
+  <script src="../resources/ngl.js"></script>
+</head>
+<body>
+  <div id="viewport"></div>
+  <canvas id="axiswidget" width="96" height="96"></canvas>
+  <script>
+  "use strict";
+
+  // Single object that owns the NGL stage and all viewer operations.
+  var NGLApp = {
+    stage: null,
+    comps: {},   // name -> NGL component
+
+    init: function () {
+      // tooltip on (NGL default): the hover label over a residue/atom. NGL's
+      // hover pick does a synchronous gl.readPixels, so hoverTimeout is raised
+      // from its 0 default -- the pick only runs once the cursor has genuinely
+      // settled, not on every transient pause during a rotate/pan sweep. These
+      // two values are the pre-prefs defaults; applyPrefs() (called from Python
+      // on ready) overrides both from the Settings dialog.
+      this.stage = new NGL.Stage("viewport", {
+        backgroundColor: "#1a1b1e", hoverTimeout: 200
+      });
+      var self = this;
+      window.addEventListener("resize", function () { self.stage.handleResize(); });
+
+      // Click picking -> report atom to Python.
+      this.stage.signals.clicked.add(function (pp) {
+        if (!pp) return;
+        var atom = pp.atom || (pp.bond && pp.bond.atom1) || pp.closestBondAtom;
+        if (!atom) return;
+        var info = {
+          structure: pp.component ? pp.component.name : null,
+          atomname: atom.atomname, element: atom.element,
+          resname: atom.resname, resno: atom.resno, chain: atom.chainname,
+          serial: atom.serial, index: atom.index,
+          ctrlKey: !!pp.ctrlKey, shiftKey: !!pp.shiftKey,
+          x: +atom.x.toFixed(3), y: +atom.y.toFixed(3), z: +atom.z.toFixed(3)
+        };
+        if (window.bridge) window.bridge.onPick(JSON.stringify(info));
+      });
+
+      this.initAxisWidget();
+      this.reportGpu();
+    },
+
+    // Apply user preferences pushed from Python once the stage exists.
+    // cfg: { background, highlightColor, hoverTimeoutMs }
+    applyPrefs: function (cfg) {
+      cfg = cfg || {};
+      if (cfg.highlightColor) this._highlightColor = cfg.highlightColor;
+      if (!this.stage) return;
+      if (cfg.background) {
+        try { this.stage.setParameters({ backgroundColor: cfg.background }); } catch (e) {}
+        document.body.style.background = cfg.background;
+      }
+      if (cfg.hoverTimeoutMs != null && this.stage.mouseObserver) {
+        try { this.stage.mouseObserver.setParameters({ hoverTimeout: cfg.hoverTimeoutMs }); } catch (e) {}
+      }
+    },
+
+    // One-time console line: is WebGL on a real GPU or a software rasteriser
+    // (llvmpipe / SwiftShader -> rotation will always be slow, nothing in the
+    // code can fix that), and at what resolution is it actually drawing.
+    reportGpu: function () {
+      try {
+        var gl = this.stage.viewer.renderer.getContext();
+        var ext = gl.getExtension("WEBGL_debug_renderer_info");
+        var rend = ext ? gl.getParameter(ext.UNMASKED_RENDERER_WEBGL)
+                       : gl.getParameter(gl.RENDERER);
+        if (window.bridge && window.bridge.log) {
+          window.bridge.log(
+            "WebGL renderer: " + rend +
+            "  |  devicePixelRatio " + window.devicePixelRatio +
+            "  |  drawing buffer " + gl.drawingBufferWidth + "x" + gl.drawingBufferHeight);
+        }
+      } catch (e) {}
+    },
+
+    applyReps: function (comp, reps) {
+      // Rebuild the structure's own representations. Highlight / clash / custom
+      // overlays live on the same component, so callers re-apply those after.
+      comp.removeAllRepresentations();
+      (reps || []).forEach(function (r) {
+        var params = Object.assign({}, r.params || {}, {
+          sele: r.sele,
+          visible: r.visible !== false
+        });
+        if (r.color) params.color = r.color;
+        if (r.opacity != null) params.opacity = r.opacity;
+        comp.addRepresentation(r.type, params);
+      });
+    },
+
+    loadStructure: function (name, data, ext, reps, autoView) {
+      if (!this.stage) {
+        if (window.bridge) window.bridge.onError("stage not initialised");
+        return;
+      }
+      var self = this;
+      var blob = new Blob([data], { type: "text/plain" });
+      this.stage.loadFile(blob, { ext: ext, name: name }).then(function (comp) {
+        self.comps[name] = comp;
+        self.applyReps(comp, reps);                // Python supplies all reps
+        if (autoView !== false) comp.autoView();   // preserve camera on reloads
+        if (window.bridge) window.bridge.onLoaded(name);
+      }).catch(function (err) {
+        if (window.bridge) window.bridge.onError("load " + name + ": " + err);
+      });
+    },
+
+    // Update only the coordinates of an already-loaded structure (keeps camera,
+    // representations and highlights; no re-parse). Atom order matches the PDB
+    // we sent, which is the universe order. `b64` is base64-encoded
+    // little-endian float32 [x0,y0,z0,x1,...] -- Python packs the frame as raw
+    // bytes rather than a JS array literal so V8 does not re-tokenize a
+    // multi-megabyte number list on every animation frame.
+    updateCoordinates: function (name, b64) {
+      var comp = this.comps[name];
+      if (!comp || typeof b64 !== "string" || !b64) return;
+      var bin = atob(b64), n = bin.length;
+      if (n % 4 !== 0) return;                       // not whole float32s
+      var bytes = new Uint8Array(n);
+      for (var i = 0; i < n; i++) bytes[i] = bin.charCodeAt(i);
+      var coords = new Float32Array(bytes.buffer);
+      // A frame whose length does not match the loaded atom count would leave
+      // NGL reading past the array (NaN positions) -- drop it, keep the last
+      // good frame on screen.
+      if (coords.length !== comp.structure.atomCount * 3) return;
+      comp.structure.updatePosition(coords);
+      comp.updateRepresentations({ position: true });
+    },
+
+    setRepresentations: function (name, reps) {
+      var comp = this.comps[name];
+      if (comp) this.applyReps(comp, reps);
+    },
+
+    setVisibility: function (name, vis) {
+      var comp = this.comps[name];
+      if (comp) comp.setVisibility(vis);
+    },
+
+    // -- selection highlighting (one translucent overlay rep per component) --
+    _hl: {},
+
+    setHighlight: function (name, sele, color) {
+      var comp = this.comps[name];
+      if (!comp) return;
+      this.clearHighlight(name);
+      if (!sele) return;
+      // Highlight: purple ball+stick over the selected atoms.
+      this._hl[name] = comp.addRepresentation("ball+stick", {
+        sele: sele,
+        color: color || this._highlightColor || "#a64dff",
+        name: "__highlight__"
+      });
+    },
+
+    clearHighlight: function (name) {
+      var r = this._hl[name], comp = this.comps[name];
+      if (r && comp) { try { comp.removeRepresentation(r); } catch (e) {} }
+      delete this._hl[name];
+    },
+
+    clearAllHighlights: function () {
+      var self = this;
+      Object.keys(this._hl).forEach(function (n) { self.clearHighlight(n); });
+    },
+
+    // -- custom per-selection representations (keyed by id, may span comps) --
+    _custom: {},
+
+    addCustomRep: function (repId, name, sele, type, color, opacity) {
+      var comp = this.comps[name];
+      if (!comp || !sele) return;
+      var r = comp.addRepresentation(type, {
+        sele: sele,
+        color: color || "element",
+        opacity: (opacity == null ? 1.0 : opacity),
+        side: "double",
+        name: "__custom__" + repId
+      });
+      (this._custom[repId] = this._custom[repId] || []).push({ comp: comp, r: r });
+    },
+
+    clearCustomRep: function (repId) {
+      (this._custom[repId] || []).forEach(function (e) {
+        try { e.comp.removeRepresentation(e.r); } catch (err) {}
+      });
+      delete this._custom[repId];
+    },
+
+    clearAllCustomReps: function () {
+      var self = this;
+      Object.keys(this._custom).forEach(function (id) { self.clearCustomRep(id); });
+    },
+
+    // -- clash highlighting (yellow spheres on clashing atoms) --
+    _clashReps: [],
+
+    setClashes: function (mapping) {
+      this.clearClashes();
+      var self = this;
+      Object.keys(mapping).forEach(function (name) {
+        var comp = self.comps[name];
+        var idx = mapping[name];
+        if (!comp || !idx || !idx.length) return;
+        var r = comp.addRepresentation("spacefill", {
+          sele: "@" + idx.join(","),
+          color: "#ffcc00", opacity: 0.5, radiusScale: 0.55,
+          name: "__clashes__"
+        });
+        self._clashReps.push({ comp: comp, r: r });
+      });
+    },
+
+    clearClashes: function () {
+      (this._clashReps || []).forEach(function (e) {
+        try { e.comp.removeRepresentation(e.r); } catch (err) {}
+      });
+      this._clashReps = [];
+    },
+
+    // -- free-floating marker spheres (e.g. red spheres flagging sequence gaps) --
+    _markers: null,
+
+    setMarkers: function (markers) {
+      this.clearMarkers();
+      if (!markers || !markers.length || !this.stage) return;
+      var shape = new NGL.Shape("markers");
+      markers.forEach(function (m) {
+        shape.addSphere(m.pos, m.color || [0.9, 0.1, 0.1], m.radius || 1.7);
+      });
+      var comp = this.stage.addComponentFromObject(shape);
+      comp.addRepresentation("buffer");
+      this._markers = comp;
+    },
+
+    clearMarkers: function () {
+      if (this._markers) {
+        try { this.stage.removeComponent(this._markers); } catch (e) {}
+        this._markers = null;
+      }
+    },
+
+    // -- Simulation Setup box-dimensions preview (yellow wireframe cuboid) --
+    _pbcBox: null,
+
+    setPbcBox: function (center, dims, color) {
+      this.clearPbcBox();
+      if (!this.stage || !center || !dims) return;
+      var hx = dims[0] / 2, hy = dims[1] / 2, hz = dims[2] / 2;
+      var cx = center[0], cy = center[1], cz = center[2];
+      var col = color || [1.0, 0.85, 0.0];
+      // Edge radius scales with the box so it stays visible (but thin) from
+      // a tiny box up to a large solvated one.
+      var radius = Math.max(0.15, 0.004 * Math.min(dims[0], dims[1], dims[2]));
+      // 8 corners indexed by (sx, sy, sz) each 0/1 -> -1/+1 along that axis.
+      var corner = function (sx, sy, sz) {
+        return [cx + (sx ? hx : -hx), cy + (sy ? hy : -hy), cz + (sz ? hz : -hz)];
+      };
+      var shape = new NGL.Shape("pbcBox");
+      // NGL's Shape has no line/wireframe primitive — thin cylinders stand
+      // in for the 12 box edges.
+      for (var sx = 0; sx < 2; sx++) {
+        for (var sy = 0; sy < 2; sy++) {
+          shape.addCylinder(corner(sx, sy, 0), corner(sx, sy, 1), col, radius);
+        }
+      }
+      for (var sx = 0; sx < 2; sx++) {
+        for (var sz = 0; sz < 2; sz++) {
+          shape.addCylinder(corner(sx, 0, sz), corner(sx, 1, sz), col, radius);
+        }
+      }
+      for (var sy = 0; sy < 2; sy++) {
+        for (var sz = 0; sz < 2; sz++) {
+          shape.addCylinder(corner(0, sy, sz), corner(1, sy, sz), col, radius);
+        }
+      }
+      var comp = this.stage.addComponentFromObject(shape);
+      comp.addRepresentation("buffer");
+      this._pbcBox = comp;
+    },
+
+    clearPbcBox: function () {
+      if (this._pbcBox) {
+        try { this.stage.removeComponent(this._pbcBox); } catch (e) {}
+        this._pbcBox = null;
+      }
+    },
+
+    setPbcBoxVisible: function (vis) {
+      if (this._pbcBox) this._pbcBox.setVisibility(!!vis);
+    },
+
+    // -- implicit-membrane plane preview (wireframe slab, two faces) --
+    _membraneSlab: null,
+
+    setMembraneSlab: function (center, normal, halfThickness, extent, color) {
+      this.clearMembraneSlab();
+      if (!this.stage || !center || !normal) return;
+      var n = new NGL.Vector3(normal[0], normal[1], normal[2]).normalize();
+      var ref = Math.abs(n.z) < 0.9 ? new NGL.Vector3(0, 0, 1) : new NGL.Vector3(1, 0, 0);
+      var u = new NGL.Vector3().crossVectors(ref, n).normalize();
+      var v = new NGL.Vector3().crossVectors(n, u).normalize();
+      var c = new NGL.Vector3(center[0], center[1], center[2]);
+      var he = extent || 45, ht = halfThickness;
+      var col = color || [0.35, 0.6, 0.95];
+      var radius = 0.25;
+      // corner(sx, sy, sz): sx/sy in {0,1} pick -/+ in-plane; sz picks -/+ face.
+      var corner = function (sx, sy, sz) {
+        return c.clone()
+          .addScaledVector(u, (sx ? 1 : -1) * he)
+          .addScaledVector(v, (sy ? 1 : -1) * he)
+          .addScaledVector(n, (sz ? 1 : -1) * ht)
+          .toArray();
+      };
+      var shape = new NGL.Shape("membraneSlab");
+      // 4 edges of each face + 4 struts connecting them (NGL Shape has no line
+      // primitive — thin cylinders, same as setPbcBox).
+      for (var sz = 0; sz < 2; sz++) {
+        shape.addCylinder(corner(0, 0, sz), corner(1, 0, sz), col, radius);
+        shape.addCylinder(corner(1, 0, sz), corner(1, 1, sz), col, radius);
+        shape.addCylinder(corner(1, 1, sz), corner(0, 1, sz), col, radius);
+        shape.addCylinder(corner(0, 1, sz), corner(0, 0, sz), col, radius);
+      }
+      for (var sx = 0; sx < 2; sx++) {
+        for (var sy = 0; sy < 2; sy++) {
+          shape.addCylinder(corner(sx, sy, 0), corner(sx, sy, 1), col, radius);
+        }
+      }
+      var comp = this.stage.addComponentFromObject(shape);
+      comp.addRepresentation("buffer");
+      this._membraneSlab = comp;
+    },
+
+    clearMembraneSlab: function () {
+      if (this._membraneSlab) {
+        try { this.stage.removeComponent(this._membraneSlab); } catch (e) {}
+        this._membraneSlab = null;
+      }
+    },
+
+    // -- membrane-embedding footprint preview (two wireframe boxes sharing
+    // the membrane's own thickness: the requested patch footprint, and the
+    // protein's own in-plane footprint -- the "gap" it occupies) --
+    _membraneFootprint: null,
+
+    setMembraneFootprint: function (patchCenter, normal, patchHalfX, patchHalfY,
+                                    halfThickness, proteinCenter, proteinHalfX,
+                                    proteinHalfY, patchColor, proteinColor) {
+      this.clearMembraneFootprint();
+      if (!this.stage || !patchCenter || !normal || !proteinCenter) return;
+      var n = new NGL.Vector3(normal[0], normal[1], normal[2]).normalize();
+      var ref = Math.abs(n.z) < 0.9 ? new NGL.Vector3(0, 0, 1) : new NGL.Vector3(1, 0, 0);
+      var u = new NGL.Vector3().crossVectors(ref, n).normalize();
+      var v = new NGL.Vector3().crossVectors(n, u).normalize();
+      var radius = 0.3;
+      var shape = new NGL.Shape("membraneFootprint");
+      // addBox: a wireframe cuboid (two faces + 4 struts, same topology as
+      // setMembraneSlab/setPbcBox) spanning +-halfX/+-halfY in-plane and
+      // +-halfThickness along normal, centered at `center` -- both boxes
+      // share halfThickness so the protein's box shows the gap through the
+      // membrane's real depth, not just a flat outline at the midplane.
+      var addBox = function (center, halfX, halfY, color) {
+        var c = new NGL.Vector3(center[0], center[1], center[2]);
+        var corner = function (sx, sy, sz) {
+          return c.clone()
+            .addScaledVector(u, (sx ? 1 : -1) * halfX)
+            .addScaledVector(v, (sy ? 1 : -1) * halfY)
+            .addScaledVector(n, (sz ? 1 : -1) * halfThickness)
+            .toArray();
+        };
+        for (var sz = 0; sz < 2; sz++) {
+          shape.addCylinder(corner(0, 0, sz), corner(1, 0, sz), color, radius);
+          shape.addCylinder(corner(1, 0, sz), corner(1, 1, sz), color, radius);
+          shape.addCylinder(corner(1, 1, sz), corner(0, 1, sz), color, radius);
+          shape.addCylinder(corner(0, 1, sz), corner(0, 0, sz), color, radius);
+        }
+        for (var sx = 0; sx < 2; sx++) {
+          for (var sy = 0; sy < 2; sy++) {
+            shape.addCylinder(corner(sx, sy, 0), corner(sx, sy, 1), color, radius);
+          }
+        }
+      };
+      addBox(patchCenter, patchHalfX, patchHalfY, patchColor || [0.35, 0.6, 0.95]);
+      addBox(proteinCenter, proteinHalfX, proteinHalfY, proteinColor || [0.95, 0.55, 0.15]);
+      var comp = this.stage.addComponentFromObject(shape);
+      comp.addRepresentation("buffer");
+      this._membraneFootprint = comp;
+    },
+
+    clearMembraneFootprint: function () {
+      if (this._membraneFootprint) {
+        try { this.stage.removeComponent(this._membraneFootprint); } catch (e) {}
+        this._membraneFootprint = null;
+      }
+    },
+
+    // -- ligand-interaction lines (Analysis tab: H-bonds, salt bridges, etc.) --
+    _interactionLines: null,
+
+    setInteractionLines: function (specs, dashed) {
+      this.clearInteractionLines();
+      if (!specs || !specs.length || !this.stage) return;
+      var radius = 0.08;  // thin, fixed -- a cosmetic overlay, not scaled to
+                          // structure size like the PBC box
+      var shape = new NGL.Shape("interactionLines");
+      specs.forEach(function (s) {
+        var col = s.color || [1.0, 1.0, 1.0];
+        var name = s.label || "interaction";  // shown on hover/pick
+        if (dashed) {
+          // NGL's Shape has no line/dash primitive (same limitation noted in
+          // setPbcBox) -- approximate a dash with short cylinder segments
+          // separated by gaps, interpolating from start to end. Every segment
+          // carries the same name so a pick anywhere on the line labels it.
+          var n = 6;
+          for (var i = 0; i < n; i += 2) {
+            var t0 = i / n, t1 = (i + 1) / n;
+            var p0 = [
+              s.start[0] + (s.end[0] - s.start[0]) * t0,
+              s.start[1] + (s.end[1] - s.start[1]) * t0,
+              s.start[2] + (s.end[2] - s.start[2]) * t0,
+            ];
+            var p1 = [
+              s.start[0] + (s.end[0] - s.start[0]) * t1,
+              s.start[1] + (s.end[1] - s.start[1]) * t1,
+              s.start[2] + (s.end[2] - s.start[2]) * t1,
+            ];
+            shape.addCylinder(p0, p1, col, radius, name);
+          }
+        } else {
+          shape.addCylinder(s.start, s.end, col, radius, name);
+        }
+      });
+      var comp = this.stage.addComponentFromObject(shape);
+      comp.addRepresentation("buffer");
+      this._interactionLines = comp;
+    },
+
+    clearInteractionLines: function () {
+      if (this._interactionLines) {
+        try { this.stage.removeComponent(this._interactionLines); } catch (e) {}
+        this._interactionLines = null;
+      }
+    },
+
+    // -- global orientation widget: fixed 2D overlay (bottom-left) reflecting
+    //    only the camera rotation (VMD-style). Directions are projected through
+    //    NGL's real rotationGroup + camera pipeline (the same transform that
+    //    moves atoms on screen), so it can't disagree with the axes we translate
+    //    along. Not part of the 3D scene (unaffected by zoom/pan).
+    _axisOn: true,
+
+    initAxisWidget: function () {
+      this._axisCanvas = document.getElementById("axiswidget");
+      if (!this._axisCanvas) return;
+      this._axisCtx = this._axisCanvas.getContext("2d");
+      var self = this;
+      var draw = function () { self.drawAxisWidget(); };
+      var vs = this.stage.viewer.signals;
+      if (vs && vs.rendered) vs.rendered.add(draw);       // fresh matrices
+      var vc = this.stage.viewerControls;
+      if (vc && vc.signals && vc.signals.changed) vc.signals.changed.add(draw);
+      draw();
+    },
+
+    setAxisWidget: function (visible) {
+      this._axisOn = !!visible;
+      this.drawAxisWidget();
+    },
+
+    drawAxisWidget: function () {
+      var cv = this._axisCanvas, ctx = this._axisCtx;
+      if (!cv || !ctx) return;
+      var W = cv.width, H = cv.height;
+      ctx.clearRect(0, 0, W, H);
+      if (!this._axisOn || !this.stage) return;
+      var viewer = this.stage.viewer;
+      var rg = viewer.rotationGroup, cam = viewer.camera;
+      rg.updateMatrixWorld();
+      cam.updateMatrixWorld();
+
+      // Camera-space unit direction of each world axis using ROTATION ONLY
+      // (orthographic: no perspective, no origin offset). Composes both the
+      // model (rotationGroup) and camera rotations, so it's correct whether NGL
+      // rotates the model or the camera. Camera looks down its local -Z.
+      var rgQ = rg.getWorldQuaternion(new NGL.Quaternion());
+      var camQc = cam.getWorldQuaternion(new NGL.Quaternion()).conjugate();
+      var cx = W / 2, cy = H / 2, L = Math.min(W, H) / 2 - 16;
+      var arms = [
+        { v: [1, 0, 0], c: "#e0393f", t: "X" },
+        { v: [0, 1, 0], c: "#37c451", t: "Y" },
+        { v: [0, 0, 1], c: "#4d8bff", t: "Z" }
+      ].map(function (a) {
+        var d = new NGL.Vector3(a.v[0], a.v[1], a.v[2]);
+        d.applyQuaternion(rgQ).applyQuaternion(camQc);
+        // NOT normalised: an axis pointing at the viewer is naturally short
+        // (correct foreshortening) instead of jittering from amplified noise.
+        return { x: cx + d.x * L, y: cy - d.y * L, depth: d.z, c: a.c, t: a.t };
+      });
+      arms.sort(function (a, b) { return a.depth - b.depth; });  // into-screen first
+      ctx.lineWidth = 2.5;
+      ctx.font = "bold 12px sans-serif";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      arms.forEach(function (p) {
+        ctx.strokeStyle = p.c;      // full brightness regardless of direction
+        ctx.fillStyle = p.c;
+        ctx.beginPath();
+        ctx.moveTo(cx, cy);
+        ctx.lineTo(p.x, p.y);
+        ctx.stroke();
+        ctx.fillText(p.t, cx + (p.x - cx) * 1.16, cy + (p.y - cy) * 1.16);
+      });
+    },
+
+    removeStructure: function (name) {
+      var comp = this.comps[name];
+      if (comp) { this.stage.removeComponent(comp); delete this.comps[name]; }
+    },
+
+    clearAll: function () {
+      if (this.stage) this.stage.removeAllComponents();
+      this.comps = {};
+    },
+
+    autoView: function () { if (this.stage) this.stage.autoView(); },
+
+    autoViewComponent: function (name) {
+      var comp = this.comps[name];
+      if (comp) comp.autoView();
+    }
+  };
+
+  // Wire up the Qt bridge, then initialise NGL. We always call onReady() so the
+  // Python side can flush queued calls even if WebGL init fails (e.g. headless).
+  function bootstrap() {
+    var nglOk = (typeof NGL !== "undefined");
+    if (!nglOk) {
+      document.getElementById("viewport").innerHTML =
+        "<p id='fatal'>Failed to load NGL from resources/ngl.js.</p>";
+    }
+
+    function finish() {
+      if (nglOk) {
+        try { NGLApp.init(); }
+        catch (e) { if (window.bridge) window.bridge.onError("init: " + e); }
+      }
+      if (window.bridge) window.bridge.onReady();
+    }
+
+    if (typeof qt !== "undefined" && qt.webChannelTransport) {
+      new QWebChannel(qt.webChannelTransport, function (channel) {
+        window.bridge = channel.objects.bridge;
+        if (!nglOk && window.bridge) window.bridge.onError("NGL not loaded");
+        finish();
+      });
+    } else {
+      // Opened in a plain browser (no Qt): still initialise the viewer.
+      finish();
+    }
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", bootstrap);
+  } else {
+    bootstrap();
+  }
+  </script>
+</body>
+</html>
