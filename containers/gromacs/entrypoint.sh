@@ -21,10 +21,9 @@ LOG_FILE="gromacs_run.log"
 # gromacs_jobkind.py at script-generation time, from the ClusterTarget's own
 # exec_style -- not probed from the node's hardware here, which would be
 # ambiguous (a node can have a GPU present without the job actually being
-# allocated it). lib64 is included alongside lib since the official
-# gromacs/gromacs images' own library directory naming hasn't been
-# confirmed against a real build yet (see Dockerfile's own caveat); an
-# empty/missing path component here is harmless.
+# allocated it). Both lib and lib64 are listed because the library
+# directory name depends on the platform; a missing path component is
+# harmless.
 case "${GROMACS_VARIANT:-cpu}" in
     cuda)
         export PATH="/opt/gromacs/cuda/bin:$PATH"

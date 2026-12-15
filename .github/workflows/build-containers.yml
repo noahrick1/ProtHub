@@ -6,13 +6,23 @@ name: Build container images
 # OCI images directly (`apptainer exec docker://...`) -- no separate
 # .sif-build step needed here.
 # Manual only: these images are built and pushed on request, never as a side
-# effect of a push. (The GROMACS image in particular has not yet been verified
+# effect of a push. (The GROMACS image has been built but not yet verified
 # against a real cluster; see containers/gromacs/README.md.)
 on:
   workflow_dispatch:
+    inputs:
+      image:
+        description: Which image to build and push
+        type: choice
+        default: all
+        options:
+          - all
+          - boltz2
+          - gromacs
 
 jobs:
   boltz2:
+    if: ${{ inputs.image == 'all' || inputs.image == 'boltz2' }}
     # Fully self-contained (MIT-licensed code + weights, see
     # containers/boltz2/Dockerfile) -- builds and publishes with no extra
     # input needed.
@@ -34,9 +44,11 @@ jobs:
           tags: ghcr.io/noahrick1/prothub-boltz2:latest
 
   gromacs:
-    # Fully self-contained (LGPL-2.1, built from the official public
-    # gromacs/gromacs Docker Hub images -- see containers/gromacs/Dockerfile)
-    # -- builds and publishes with no extra input needed, same as Boltz-2.
+    if: ${{ inputs.image == 'all' || inputs.image == 'gromacs' }}
+    # Fully self-contained (LGPL-2.1, built from the pinned source release --
+    # see containers/gromacs/Dockerfile) -- builds and publishes with no
+    # extra input needed, same as Boltz-2. A CPU and a CUDA compile: expect
+    # the better part of an hour.
     runs-on: ubuntu-latest
     permissions:
       contents: read

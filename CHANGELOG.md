@@ -41,6 +41,10 @@ All notable changes to ProtHub are listed here. The format follows
   sugar and a ceramide) joined only by the CERA/CERB patch. The PSF build now applies it wherever a sugar
   sits at bond distance from a ceramide, so the ceramide no longer gets an invented `O1`/`HO1` and the
   sugar is no longer left unbonded. Embedding in a membrane now drops a glycolipid's two halves together.
+- **The GROMACS container image can be built.** Its Dockerfile copied GROMACS out of official Docker Hub
+  images and tags that do not exist (the official images stop at 2022.2), so the image was never
+  published and pulling it failed. It now compiles the pinned 2024.3 source release, once for CPU and once
+  for CUDA 12.4. The workflow can build a single image (`all`, `boltz2` or `gromacs`).
 - Merging components gives one chain letter per original chain instead of one per segment.
 
 ## [0.1.0] - 2026-12-15
