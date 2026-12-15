@@ -103,9 +103,11 @@ def stream_files() -> List[Path]:
     """The downloaded MacKerell stream tree (everything beyond the base files)."""
     if not CHARMM36_DIR.is_dir():
         return []
-    base = {p.name for p in base_files()}
+    # A user drop-in with the same basename replaces the downloaded stream
+    # file, so the same residues are never defined twice.
+    skip = {p.name for p in base_files()} | {p.name for p in user_files()}
     return sorted(p for p in CHARMM36_DIR.rglob("*")
-                  if p.suffix.lower() in _TOP_EXTS and p.name not in base)
+                  if p.suffix.lower() in _TOP_EXTS and p.name not in skip)
 
 
 def user_files() -> List[Path]:

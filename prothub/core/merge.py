@@ -83,13 +83,26 @@ def merge_universes(components: Iterable[Component]) -> mda.Universe:
         # position-assigned one. Every other segment still gets whatever
         # the pool hands out next, in the same cyclic order as before.
         pool = [c for c in _CHAIN_POOL if c != "M"]
+        # Chain letters follow the *original chain*, not the segment. A structure routinely has several
+        # segments sharing one chain ID (a chain split at a gap, or by a segment-splitting tool), and the
+        # Selections panel lists chains by chainID -- so handing out one letter per segment turned a
+        # single protein chain into dozens of chains after a merge. A segment with no chain ID of its own
+        # (PSF-built output carries none) still gets one letter per segment, as before, and the same
+        # chain letter in two different components still gets two different letters.
+        seg_component = [ci for ci, pairs in enumerate(renames) for _ in pairs]
+        original_chain = [str(seg.atoms.chainIDs[0]).strip() if seg.atoms.n_atoms else ""
+                          for seg in merged.segments]
+        letters: Dict[tuple, str] = {}
         j = 0
         for i, seg in enumerate(merged.segments):
             if original_segids[i] == "MEMB":
                 seg.atoms.chainIDs = "M"
-            else:
-                seg.atoms.chainIDs = pool[j % len(pool)]
+                continue
+            key = (seg_component[i], original_chain[i]) if original_chain[i] else (seg_component[i], None, i)
+            if key not in letters:
+                letters[key] = pool[j % len(pool)]
                 j += 1
+            seg.atoms.chainIDs = letters[key]
     return merged
 
 

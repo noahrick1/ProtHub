@@ -19,7 +19,44 @@ from prothub.builds.charmm import psfbuilder as PB
 D = Path(__file__).resolve().parents[1] / "prothub" / "examples"
 
 
+def _many_segment_protein(asm, n_segments=40):
+    """1UBQ re-segmented into `n_segments` consecutive pieces that all keep chain ID "A": a protein with
+    far more segments than chains. The Selections panel reads chainID, so it still lists one chain."""
+    import numpy as np
+    from prothub.core.assembly import Component
+    src = asm.load(D / "1UBQ.pdb").universe
+    n_res = src.residues.n_residues
+    seg_of_res = np.minimum(np.arange(n_res) * n_segments // n_res, n_segments - 1)
+    u = mda.Universe.empty(src.atoms.n_atoms, n_residues=n_res, n_segments=n_segments,
+                           atom_resindex=src.atoms.resindices, residue_segindex=seg_of_res, trajectory=True)
+    u.add_TopologyAttr("names", src.atoms.names)
+    u.add_TopologyAttr("resnames", src.residues.resnames)
+    u.add_TopologyAttr("resids", src.residues.resids)
+    u.add_TopologyAttr("segids", [f"S{i:02d}" for i in range(n_segments)])
+    u.add_TopologyAttr("chainIDs", ["A"] * src.atoms.n_atoms)
+    u.atoms.positions = src.atoms.positions
+    return Component("many_seg_protein", u)
+
+
+def test_many_segments_one_chain():
+    """Chain letters follow the original chain, not the segment: a protein that is one chain but many
+    segments must stay one chain after a merge (it used to become one chain per segment -- dozens)."""
+    asm = Assembly()
+    prot = _many_segment_protein(asm, 40)
+    assert prot.universe.segments.n_segments == 40 and set(prot.universe.atoms.chainIDs) == {"A"}
+    other = asm.load(D / "3PTB.pdb")
+    m = merge_universes([prot, other])
+    distinct = set(m.atoms.chainIDs)
+    assert len(distinct) == 2, f"40 segments of one chain exploded into {len(distinct)} chains: {sorted(distinct)}"
+    first_chain = {m.atoms.chainIDs[i] for i in range(prot.n_atoms)}
+    assert len(first_chain) == 1, f"the protein's atoms span chains {sorted(first_chain)}"
+    segids = list(m.segments.segids)
+    assert len(segids) == len(set(segids)) == 41, "segids must stay one per segment and unique"
+    print("a protein of 40 segments in one chain merges as ONE chain (segids still unique): OK")
+
+
 def main():
+    test_many_segments_one_chain()
     asm = Assembly()
     c3 = asm.load(D / "3PTB.pdb")
     c1 = asm.load(D / "1UBQ.pdb")

@@ -180,6 +180,58 @@ def build_disulfide_patches(pairs: List[DisulfidePair]) -> PatchSet:
     return ps
 
 
+def build_glycolipid_patches(universe, sugar_resnames, real_resname=None,
+                             link_cutoff: float = 1.8) -> PatchSet:
+    """Link each glycosylated ceramide's sugar to its ceramide with CHARMM's
+    ``CERA``/``CERB`` patch (1 = sugar, 2 = ceramide).
+
+    A glycolipid is two CHARMM residues -- a sugar and a ``CER*`` ceramide --
+    joined by a glycosidic bond that only exists through that patch. A
+    structure carries the link as geometry: the sugar keeps its own ``O1`` and
+    sits at bond distance from the ceramide's ``C1S``, while the ceramide has
+    no ``O1`` of its own (the patch deletes it). Built without the patch, the
+    two residues are independent: psfgen invents an ``O1`` and ``HO1`` on the
+    ceramide and no bond joins the sugar to it.
+
+    The anomeric configuration comes from the CHARMM sugar name (``BGAL`` is
+    beta, ``AGLC`` alpha): beta sugars take ``CERB``, alpha sugars ``CERA``.
+    ``real_resname(residue)`` maps a residue to its true name when the
+    structure carries a stand-in; ``sugar_resnames`` is the set of CHARMM
+    carbohydrate residue names."""
+    import numpy as np
+    from scipy.spatial import cKDTree
+
+    ps = PatchSet()
+    name_of = real_resname or (lambda r: str(r.resname).strip().upper())
+    sugars = []        # (O1 atom index, residue)
+    for res in universe.residues:
+        nm = name_of(res)
+        if nm in sugar_resnames and nm[:1] in ("A", "B"):
+            o1 = [a.index for a in res.atoms if a.name == "O1"]
+            if o1:
+                sugars.append((o1[0], res))
+    if not sugars:
+        return ps
+    pos = universe.atoms.positions
+    tree = cKDTree(pos[[i for i, _ in sugars]])
+    for res in universe.residues:
+        if not name_of(res).startswith("CER"):
+            continue
+        names = {a.name: a.index for a in res.atoms}
+        if "C1S" not in names or "O1" in names:
+            continue
+        d, k = tree.query(pos[names["C1S"]], k=1)
+        if d > link_cutoff:
+            continue
+        o1_index, sugar = sugars[int(k)]
+        patch = "CERB" if name_of(sugar).startswith("B") else "CERA"
+        ps.calls.append(PatchCall(
+            name=patch, slots=[o1_index, names["C1S"]], named=True,
+            comment=f"glycolipid link {name_of(sugar)} {sugar.resid} - {name_of(res)} {res.resid}"))
+        ps.notes.append(f"{name_of(sugar)} {sugar.resid} - {name_of(res)} {res.resid}: patch {patch}")
+    return ps
+
+
 def _generic(name: str, site: MetalSite, ligs) -> PatchCall:
     """Metal in slot 1; each distinct ligand residue gets the next slot."""
     slots = [site.index]                          # slot 1 = metal

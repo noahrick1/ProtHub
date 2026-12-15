@@ -223,12 +223,31 @@ def download_limonada_patch(preset: MembranePreset) -> MembraneDownloadResult:
 
 # ------------------------------------------------------- CHARMM-GUI archive
 
+def _supersedes(data: bytes, old: Path) -> bool:
+    """Whether a tarball stream file should replace the pool's same-named
+    one: it must define every residue and patch the pool's file does, plus at
+    least one more. CHARMM36 stream files are revised over time (the
+    miscellaneous-lipid stream gained PAPE, PAPS and dozens of others), so a
+    system built from a newer revision can use lipids an older pool copy
+    lacks; a differently-scoped file that merely shares the name (fewer
+    residues, or a different set) is left alone."""
+    from ..builds.charmm import toppar as TP
+    new_resi, new_pres = set(), set()
+    for line in data.decode("utf-8", errors="ignore").splitlines():
+        if (m := TP._RESI_RE.match(line)):
+            new_resi.add(m.group(1).upper())
+        elif (m := TP._PRES_RE.match(line)):
+            new_pres.add(m.group(1).upper())
+    old_resi, old_pres = TP._resis_and_pres_in(old)
+    return bool(old_resi <= new_resi and old_pres <= new_pres
+                and (new_resi - old_resi or new_pres - old_pres))
+
+
 def _import_charmmgui_toppar_extras(tf: tarfile.TarFile, names: list) -> list:
     """Copy any ``toppar/*.str`` stream file from the tarball's own bundled
     force-field set into ProtHub's parameter pool as a user drop-in --
-    skipping any basename the pool already covers (a plain "own copy already
-    exists" check via :func:`prothub.builds.charmm.toppar.topology_files`,
-    not a full CHARMM36-version comparison). CHARMM-GUI ships the *exact*
+    skipping any basename the pool already covers unless the tarball's copy is a
+    strict superset of it (see :func:`_supersedes`). CHARMM-GUI ships the *exact*
     stream files used to build this specific system (e.g.
     ``toppar_all36_lipid_lps.str`` for an LPS-containing outer membrane,
     ``toppar_all36_lipid_archaeal.str`` for the archaeal preset) alongside
@@ -245,21 +264,22 @@ def _import_charmmgui_toppar_extras(tf: tarfile.TarFile, names: list) -> list:
     raises (a copy failure is silently skipped, not fatal to the download)."""
     from ..builds.charmm import toppar as TP
     try:
-        existing = {p.name for p in TP.topology_files()}
+        existing = {p.name: p for p in TP.topology_files()}
     except Exception:
-        existing = set()
+        existing = {}
     added: List[str] = []
     for name in names:
         if not name.startswith("tarball/toppar/") or not name.endswith(".str"):
             continue
         basename = Path(name).name
-        if basename in existing:
-            continue
         try:
             member = tf.extractfile(name)
             if member is None:
                 continue
             data = member.read()
+            old = existing.get(basename)
+            if old is not None and not _supersedes(data, old):
+                continue
             TP.USER_TOPPAR_DIR.mkdir(parents=True, exist_ok=True)
             (TP.USER_TOPPAR_DIR / basename).write_bytes(data)
             added.append(basename)

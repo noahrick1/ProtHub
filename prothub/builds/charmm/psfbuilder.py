@@ -29,6 +29,7 @@ import numpy as np
 from ...core import altlocs
 from ...core import labels
 from ...core.io_pdb import universe_to_pdb_string
+from ...core.mda_selections import ION_RESNAMES
 from . import patches as PA
 from . import toppar
 
@@ -208,7 +209,7 @@ def _renumber_insertion_codes(universe) -> Tuple[object, List[str]]:
     return u2, warnings_out + conflict_notes, resid_map
 
 
-def _renumber_fragmented_hetero(universe) -> Tuple[object, List[str]]:
+def _renumber_fragmented_hetero(universe, skip_resnames=frozenset()) -> Tuple[object, List[str]]:
     """Renumber non-polymer residues (water, ions, lipids, small molecules --
     anything not "protein or nucleic") to be resid-contiguous per resname
     before autopsf sees them.
@@ -259,12 +260,49 @@ def _renumber_fragmented_hetero(universe) -> Tuple[object, List[str]]:
 
     resnames = np.asarray(residues.resnames)
     resids = np.asarray(residues.resids)
-    fragmented = []
+    chains = np.array([_residue_chain(r) for r in residues])
+    # residues built in the separate alias pass never reach autopsf, so they
+    # must not sit inside its numbering run (they would leave a gap in it)
+    hetero_idx = np.array([i for i in hetero_idx
+                           if str(resnames[i]).strip().upper() not in skip_resnames], dtype=int)
+    if hetero_idx.size == 0:
+        return universe, []
+    glycan_names = _glycan_resnames()
+    solvent_names = ION_RESNAMES | _WATER_RESNAMES
+
+    # autopsf segments solvent, ions, glycans and "everything else" (lipids,
+    # ligands) as separate classes, each split wherever the resid is not the
+    # previous one + 1. Water and ions are a single resname each, so one
+    # contiguous run per resname is enough. Lipids are different: a membrane
+    # interleaves its lipid types in file order, so numbering each type
+    # separately still leaves a gap at every change of type and autopsf opens
+    # a new segment there (hundreds of them for a mixed membrane). Everything
+    # in the "other" class is therefore numbered as one run per chain, in file
+    # order.
+    groups: List[np.ndarray] = []
     for name in sorted(set(resnames[hetero_idx])):
-        idx = hetero_idx[resnames[hetero_idx] == name]
-        rid = sorted(int(r) for r in resids[idx])
-        if any(b != a + 1 for a, b in zip(rid, rid[1:])):
-            fragmented.append(name)
+        if name in solvent_names or name in glycan_names:
+            groups.append(hetero_idx[resnames[hetero_idx] == name])
+    other = np.array([i for i in hetero_idx
+                      if resnames[i] not in solvent_names and resnames[i] not in glycan_names],
+                     dtype=int)
+    for chain in dict.fromkeys(chains[other]):
+        groups.append(other[chains[other] == chain])
+
+    fragmented = []
+    for idx in groups:
+        rid = [int(r) for r in resids[idx]] if idx.size and \
+            (resnames[idx[0]] in solvent_names or resnames[idx[0]] in glycan_names) \
+            else None
+        if rid is None:
+            # an "other" chain group: contiguous only if it already runs +1 in file order
+            order_ok = all(int(resids[b]) == int(resids[a]) + 1 for a, b in zip(idx, idx[1:]))
+            if not order_ok:
+                fragmented.append(idx)
+        else:
+            rid = sorted(rid)
+            if any(b != a + 1 for a, b in zip(rid, rid[1:])):
+                fragmented.append(idx)
     if not fragmented:
         return universe, []
 
@@ -274,19 +312,132 @@ def _renumber_fragmented_hetero(universe) -> Tuple[object, List[str]]:
     resnames = np.asarray(residues.resnames)
     next_start = int(new_resids.max()) + 1 if new_resids.size else 1
     warnings_out: List[str] = []
-    for name in fragmented:
-        idx = np.where(resnames == name)[0]     # already file-order (ascending index)
+    for idx in fragmented:
         last = next_start + len(idx) - 1
         new_resids[idx] = np.arange(next_start, last + 1)
+        kinds = sorted(set(resnames[idx]))
+        label = kinds[0] if len(kinds) == 1 else f"{len(kinds)} kinds of non-polymer"
         warnings_out.append(
-            f"{len(idx)} {name} residue(s) had gaps in their numbering (likely "
-            f"from earlier atom removal) — renumbered {next_start}..{last} so "
+            f"{len(idx)} {label} residue(s) had gaps or interleaved numbering (likely "
+            f"from earlier atom removal or a mixed membrane) — renumbered {next_start}..{last} so "
             "autopsf builds one segment instead of fragmenting into many, with "
             "no risk of colliding with another residue's number once chain "
             "info is gone post-PSF. No atoms were added, removed, or moved.")
         next_start = last + 1
     residues.resids = new_resids
     return u2, warnings_out
+
+
+_PDB_RESNAME_WIDTH = 4
+
+
+def _alias_token(real: str, taken: set) -> str:
+    """A 4-character stand-in for the long residue name ``real``: its leading
+    characters plus a counter (``CER160`` -> ``CER0``, ``PAIPE``/``PAIPG`` ->
+    ``PAI0``/``PAI1``), so a token in a log or intermediate file still reads
+    as the residue it stands for. Never a name the pool already defines or the
+    structure already uses -- the whole point is to avoid landing on a
+    different, real residue."""
+    for digits in (1, 2, 3):
+        prefix = real[:_PDB_RESNAME_WIDTH - digits]
+        for n in range(10 ** digits):
+            cand = f"{prefix}{n:0{digits}d}"
+            if cand not in taken:
+                return cand
+    raise ValueError(f"no free 4-character stand-in for residue name {real!r}")
+
+
+def _alias_long_resnames(universe) -> Tuple[object, Dict[str, str], List[str]]:
+    """Give every residue name wider than the PDB's 4-character column a
+    unique 4-character stand-in, so it survives the PDB round trip psfgen
+    needs. Without this the writer cuts ``CER160`` to ``CER1`` -- a different,
+    real CHARMM residue (a longer ceramide), which psfgen then builds without
+    complaint -- or cuts two residues to the same name (``PAIPE``/``PAIPG``).
+
+    Returns ``(universe, {stand-in: real name}, warnings)``; the mapping feeds
+    the same ``pdbalias`` pass confirmed truncation aliases use, so the PSF
+    carries the real name. ``(universe, {}, [])`` when nothing is too long."""
+    names = sorted({str(n).strip() for n in universe.residues.resnames
+                    if len(str(n).strip()) > _PDB_RESNAME_WIDTH})
+    if not names:
+        return universe, {}, []
+    try:
+        known = set(toppar.known_residues())
+    except Exception:
+        known = set()
+    taken = known | {str(n).strip().upper() for n in universe.residues.resnames}
+    token_for: Dict[str, str] = {}
+    for real in names:
+        tok = _alias_token(real.upper(), taken)
+        taken.add(tok)
+        token_for[real] = tok
+
+    u2 = _editable_copy(universe)
+    for res in u2.residues:
+        real = str(res.resname).strip()
+        if real in token_for:
+            res.resname = token_for[real]
+    aliases = {tok: real.upper() for real, tok in token_for.items()}
+    warnings_out = [
+        f"Residue name {real} is longer than the PDB's {_PDB_RESNAME_WIDTH}-character "
+        f"column, so it was built under the stand-in name {tok}; the PSF carries {real}."
+        for real, tok in token_for.items()]
+    return u2, aliases, warnings_out
+
+
+def _with_glycolipid_patches(universe, patches, long_aliases: Dict[str, str]):
+    """``patches`` plus the glycosidic-link patch for every glycosylated
+    ceramide in ``universe`` (see :func:`patches.build_glycolipid_patches`).
+    A link is only requested when the topology pool defines its patch, so a
+    pool without the glycolipid stream builds as before instead of failing in
+    psfgen; the skipped links are reported."""
+    try:
+        found = PA.build_glycolipid_patches(
+            universe, _glycan_resnames(),
+            real_resname=lambda r: long_aliases.get(str(r.resname).strip().upper(),
+                                                    str(r.resname).strip().upper()))
+    except Exception:
+        return patches, []
+    if not found.calls:
+        return patches, []
+    usable = [c for c in found.calls if toppar.files_for_patch(c.name)]
+    skipped = len(found.calls) - len(usable)
+    notes = [f"{len(usable)} glycolipid sugar-ceramide link(s) built with CERA/CERB."] if usable else []
+    if skipped:
+        notes.append(f"{skipped} glycolipid link(s) were left unbonded: the topology pool has no "
+                     "CERA/CERB patch (download the CHARMM-GUI glycolipid stream, "
+                     "toppar_all36_carb_glycolipid.str).")
+    if not usable:
+        return patches, notes
+    merged = PA.PatchSet(calls=list(patches.calls) if patches else [],
+                         notes=list(patches.notes) if patches else [])
+    merged.calls.extend(usable)
+    merged.notes.extend(found.notes)
+    return merged, notes
+
+
+def _residue_chain(residue) -> str:
+    try:
+        return str(residue.atoms.chainIDs[0]).strip()
+    except Exception:
+        return ""
+
+
+_WATER_RESNAMES = frozenset(("HOH", "WAT", "TIP3", "TIP4", "TIP5", "SOL", "H2O", "TIP", "SPC"))
+
+
+def _glycan_resnames() -> frozenset:
+    """Residue names the CHARMM carbohydrate topologies define -- the
+    stand-in for VMD's own ``glycan`` class, which autopsf segments by
+    connected fragment rather than by resid numbering."""
+    names: set = set()
+    try:
+        for f in toppar.topology_files():
+            if "carb" in f.name.lower() or "glycolipid" in f.name.lower():
+                names |= toppar._resis_and_pres_in(f)[0]
+    except Exception:
+        pass
+    return frozenset(names)
 
 
 # PDB ion names -> (CHARMM residue name, CHARMM atom name). autopsf carries
@@ -453,8 +604,13 @@ def generate_psf(universe, out_psf, patches: "PA.PatchSet | None" = None,
     u, prep_warnings = _resolve_altlocs(u)
     u, icode_warnings, resid_map = _renumber_insertion_codes(u)
     u, ion_warnings = _alias_ion_names(u)
-    u, hetero_warnings = _renumber_fragmented_hetero(u)
-    prep_warnings = prep_warnings + icode_warnings + ion_warnings + hetero_warnings
+    u, long_aliases, long_warnings = _alias_long_resnames(u)
+    if long_aliases:
+        resname_aliases = {**long_aliases, **(resname_aliases or {})}
+    u, hetero_warnings = _renumber_fragmented_hetero(
+        u, {k.upper() for k in (resname_aliases or {})})
+    prep_warnings = (prep_warnings + icode_warnings + ion_warnings + hetero_warnings
+                     + long_warnings)
 
     # PSF generation preserves the input's coordinate frame and does not
     # center the structure at the origin. The NAMD engine's cellOrigin
@@ -475,6 +631,9 @@ def generate_psf(universe, out_psf, patches: "PA.PatchSet | None" = None,
         alias_atoms = u.atoms[[]]
         main_atoms = u.atoms
 
+    patches, glyco_warnings = _with_glycolipid_patches(u, patches, long_aliases)
+    prep_warnings = prep_warnings + glyco_warnings
+
     extra_pres = {c.name for c in patches.calls} if patches else set()
     tops, unmatched = toppar.select_topologies(set(main_atoms.resnames), extra_pres=extra_pres)
     alias_tops: List[Path] = []
@@ -482,6 +641,7 @@ def generate_psf(universe, out_psf, patches: "PA.PatchSet | None" = None,
         alias_tops, alias_unmatched = toppar.select_topologies(
             set(alias_atoms.resnames), resname_aliases=resname_aliases)
         unmatched = sorted(set(unmatched) | set(alias_unmatched))
+    unmatched = [long_aliases.get(name, name) for name in unmatched]
     if not tops and not alias_tops:
         return PSFResult(False, error="No topology files found in the pool.",
                          unmatched=sorted(unmatched), warnings=prep_warnings)
@@ -515,7 +675,7 @@ def generate_psf(universe, out_psf, patches: "PA.PatchSet | None" = None,
         applied: List[str] = []
         if patches and patches.calls:
             psf2, pdb2, plog, perr, applied = _run_patch_pass(
-                vmd, psf, pdb, tops, patches, u, tmp)
+                vmd, psf, pdb, list(dict.fromkeys(tops + alias_tops)), patches, u, tmp)
             log += "\n---- metal patch pass ----\n" + plog
             if perr:
                 return PSFResult(False, error="Metal patch pass failed:\n" + perr,

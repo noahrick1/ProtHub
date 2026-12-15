@@ -270,7 +270,7 @@ MEMBRANE_PRESETS: Dict[str, MembranePreset] = {
 def _charmmgui_archive_preset(key: str, label: str, biology: str,
                               archive_type: str) -> MembranePreset:
     """Shared boilerplate for a CHARMM-GUI biomembrane-archive preset --
-    all 18 realistic membrane systems from Pogozheva et al. 2022 are
+    the realistic membrane systems from Pogozheva et al. 2022 are
     fetched the same way (see membrane_download.download_charmmgui_archive_patch):
     the real equilibrated/production snapshot and its matching PSF, bare
     (water/ions stripped on download -- solvate via the Waterbox panel
@@ -292,7 +292,7 @@ def _charmmgui_archive_preset(key: str, label: str, biology: str,
 
 
 def _charmmgui_archive_presets() -> Dict[str, MembranePreset]:
-    """All 18 systems from CHARMM-GUI's biomembrane archive
+    """The systems from CHARMM-GUI's biomembrane archive that ProtHub offers
     (charmm-gui.org/?doc=archive&lib=biomembrane), keyed the same way
     MEMBRANE_PRESETS itself is."""
     entries = [
@@ -301,8 +301,6 @@ def _charmmgui_archive_presets() -> Dict[str, MembranePreset]:
          "Realistic asymmetric mammalian plasma membrane.", "PMm"),
         ("fungal_plasma_membrane", "Fungal plasma membrane",
          "Realistic asymmetric fungal plasma membrane.", "PMf"),
-        ("plant_plasma_membrane", "Plant/algal plasma membrane",
-         "Realistic asymmetric plant/algal plasma membrane.", "PMp"),
         ("mammalian_er", "Mammalian endoplasmic reticulum",
          "Mammalian endoplasmic reticulum membrane.", "ERm"),
         ("fungal_er", "Fungal endoplasmic reticulum",
@@ -672,6 +670,7 @@ def plan_embed(protein_universe, patch_universe, plane: MembraneModel,
     oversize_resindices = set(np.unique(resindices[oversize_mask]).tolist())
     clash_resindices = set(np.unique(resindices[clash_mask]).tolist())
     drop_resindices = oversize_resindices | clash_resindices
+    drop_resindices |= _bonded_partners(transformed, drop_resindices)
     keep_mask = np.array([ri not in drop_resindices for ri in resindices], dtype=bool)
 
     removed_by_resname: dict = {}
@@ -689,6 +688,31 @@ def plan_embed(protein_universe, patch_universe, plane: MembraneModel,
                      patch_universe=transformed, keep_mask=keep_mask,
                      n_kept_residues=n_kept_residues, removed_by_resname=removed_by_resname,
                      n_oversize_residues=n_oversize, n_clash_residues=n_clash)
+
+
+def _bonded_partners(universe, dropped: set) -> set:
+    """Residues covalently bonded, across residue boundaries, to a residue in
+    ``dropped`` -- followed transitively. A glycolipid is two residues (a
+    sugar and its ceramide), so trimming whole residues one at a time can keep
+    one half and drop the other, leaving a sugar with no lipid under it."""
+    if not dropped or not hasattr(universe, "bonds") or len(universe.bonds) == 0:
+        return set()
+    pairs = universe.bonds.to_indices()
+    ri = universe.atoms.resindices
+    a, b = ri[pairs[:, 0]], ri[pairs[:, 1]]
+    cross = a != b
+    links: dict = {}
+    for x, y in zip(a[cross].tolist(), b[cross].tolist()):
+        links.setdefault(x, set()).add(y)
+        links.setdefault(y, set()).add(x)
+    out: set = set()
+    frontier = list(dropped)
+    while frontier:
+        for nb in links.get(frontier.pop(), ()):
+            if nb not in dropped and nb not in out:
+                out.add(nb)
+                frontier.append(nb)
+    return out
 
 
 @dataclass

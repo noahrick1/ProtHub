@@ -15,6 +15,34 @@ All notable changes to ProtHub are listed here. The format follows
   unlocks the kind when it finishes. Jobs now run that downloaded file instead of pulling from the registry
   when they start. The kind you last chose comes back when you return to a resource that has its image.
 
+### Removed
+- The plant/algal plasma membrane preset. Its glycosylated sterols have atom names that start with a
+  digit, which psfgen cannot read, so a PSF could not be built from it.
+
+### Fixed
+- **A protein no longer turns into dozens of chains after loop rebuilding.** Splicing rebuilt residues
+  into a structure (gap filling, mutation reversion, rebuilt fusion-partner holes) used to give every
+  residue its own segment. Embedding such a protein in a membrane then listed one chain per residue in
+  the Selections panel. Segments now stay as they were in the original structure.
+- **Membrane lipids missing from the CHARMM36 pool are now covered.** The downloaded pool's stream files can
+  be older than the ones a CHARMM-GUI membrane was built with (the mammalian plasma membrane's PAPE and PAPS
+  were undefined). Downloading a CHARMM-GUI membrane now replaces a same-named pool stream file with the
+  archive's copy when that copy keeps everything the old one defines and adds more.
+- **A membrane-embedded protein no longer builds into hundreds of PSF segments.** Lipid types are
+  interleaved in a membrane, and the PSF builder opens a new segment wherever a residue number is not the
+  previous one plus 1. Lipids and ligands are now numbered as one run per chain, so a mammalian plasma
+  membrane around a protein builds 6 segments instead of 110 (29 instead of hundreds for a 3x3 tiled patch).
+- **Residue names longer than four characters are no longer cut in the PSF build.** The PDB name column is
+  four characters wide, so `CER160` became `CER1`, a different CHARMM ceramide, and psfgen built that
+  one without complaint; `PAIPE` and `PAIPG` both became `PAIP`. Each long name now goes through the build
+  under a unique four-character stand-in that keeps its leading letters (`CER160` as `CER0`), and the
+  PSF carries the real name. The build warnings list each stand-in.
+- **Glycolipids keep their sugar-ceramide bond in the PSF.** A glycolipid is two CHARMM residues (a
+  sugar and a ceramide) joined only by the CERA/CERB patch. The PSF build now applies it wherever a sugar
+  sits at bond distance from a ceramide, so the ceramide no longer gets an invented `O1`/`HO1` and the
+  sugar is no longer left unbonded. Embedding in a membrane now drops a glycolipid's two halves together.
+- Merging components gives one chain letter per original chain instead of one per segment.
+
 ## [0.1.0] - 2026-12-15
 
 First public release.

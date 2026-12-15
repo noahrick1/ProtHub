@@ -290,6 +290,56 @@ def test_import_charmmgui_archive_bytes():
         print("import_charmmgui_archive_bytes: missing-PSF-in-tarball guard OK")
 
 
+def test_toppar_extras_supersede_older_streams():
+    """A tarball stream file replaces the pool's same-named one only when it
+    keeps every residue/patch of that file and adds more (the real case: the
+    miscellaneous-lipid stream gaining PAPE/PAPS); a same-named file that
+    drops residues is left alone; a new basename is simply added."""
+    from prothub.builds.charmm import toppar as TP
+    from prothub.core import membrane_download as MD
+
+    def stream(*resis):
+        return "".join(f"RESI {r} 0.00\nATOM C1 CT1 0.0\n\n" for r in resis).encode()
+
+    def tar_of(files):
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+            for name, data in files.items():
+                ti = tarfile.TarInfo(f"tarball/toppar/{name}")
+                ti.size = len(data)
+                tf.addfile(ti, io.BytesIO(data))
+        buf.seek(0)
+        return tarfile.open(fileobj=buf, mode="r:gz")
+
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        pool, user = root / "charmm36", root / "user"
+        (pool / "stream").mkdir(parents=True)
+        (pool / "stream" / "old_misc.str").write_bytes(stream("AAA", "BBB"))
+        (pool / "stream" / "narrow.str").write_bytes(stream("AAA", "BBB"))
+        saved = (TP.CHARMM36_DIR, TP.USER_TOPPAR_DIR, TP._RES_DIR)
+        TP.CHARMM36_DIR, TP.USER_TOPPAR_DIR, TP._RES_DIR = pool, user, root / "none"
+        try:
+            TP.refresh()
+            assert {"AAA", "BBB"} <= TP.known_residues()
+            tf = tar_of({"old_misc.str": stream("AAA", "BBB", "PAPE"),
+                         "narrow.str": stream("AAA"),
+                         "fresh.str": stream("CCC")})
+            added = MD._import_charmmgui_toppar_extras(tf, tf.getnames())
+            assert sorted(added) == ["fresh.str", "old_misc.str"], added
+            known = TP.known_residues()
+            assert {"AAA", "BBB", "PAPE", "CCC"} <= known
+            # the superseded stream file is no longer loaded alongside its replacement
+            names = [p.name for p in TP.topology_files()]
+            assert names.count("old_misc.str") == 1, names
+            assert sorted(f.name for f in TP.files_for_residue("AAA")) == ["narrow.str", "old_misc.str"]
+            assert not (user / "narrow.str").exists()
+        finally:
+            TP.CHARMM36_DIR, TP.USER_TOPPAR_DIR, TP._RES_DIR = saved
+            TP.refresh()
+    print("tarball stream files supersede older same-named ones only as strict supersets OK")
+
+
 def main():
     test_no_download_url()
     test_no_archive_type()
@@ -298,6 +348,7 @@ def main():
     test_parse_box_ab()
     test_import_zip_bytes()
     test_import_charmmgui_archive_bytes()
+    test_toppar_extras_supersede_older_streams()
     print("\nMEMBRANE DOWNLOAD OK")
 
 

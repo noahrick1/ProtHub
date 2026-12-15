@@ -26,6 +26,8 @@ import warnings
 from typing import Iterable, Tuple
 
 import MDAnalysis as mda
+import numpy as np
+from MDAnalysis.core import topologyattrs as _ta
 
 _ATOM_LEVEL_DEFAULTS = {
     "altLocs": "",
@@ -86,6 +88,44 @@ def _align_attrs(a: mda.Universe, b: mda.Universe) -> None:
     for u in (a, b):
         if not hasattr(u.atoms, "resnums"):
             u.add_TopologyAttr("resnums", list(u.residues.resids))
+
+
+def regroup_segments(merged: mda.Universe, residue_segids) -> mda.Universe:
+    """Rebuild `merged` so its segments are the distinct values of
+    `residue_segids` (one per residue, in `merged`'s residue order), keeping
+    every other topology attribute, bonds and coordinates.
+
+    ``mda.Merge(*groups)`` makes one segment per *group*, so merging a
+    structure residue by residue turns an N-residue protein into N
+    segments; changing their segid strings afterwards never reduces the
+    number of Segment objects, so the topology has to be rebuilt.
+    """
+    segids = [str(x) for x in residue_segids]
+    order = list(dict.fromkeys(segids))
+    seg_index = {sid: i for i, sid in enumerate(order)}
+    n_res = merged.residues.n_residues
+    if len(segids) != n_res:
+        raise ValueError("one segid per residue is required")
+    new = mda.Universe.empty(
+        merged.atoms.n_atoms, n_residues=n_res, n_segments=len(order),
+        atom_resindex=merged.atoms.resindices,
+        residue_segindex=np.array([seg_index[s] for s in segids], dtype=int),
+        trajectory=True)
+    for attr in merged._topology.attrs:
+        name = attr.attrname
+        if name in ("segids", "segindices", "resindices"):
+            continue
+        if isinstance(attr, _ta._Connection):
+            new.add_TopologyAttr(name, list(attr.values))
+        elif isinstance(attr, _ta.AtomAttr):
+            new.add_TopologyAttr(name, getattr(merged.atoms, name))
+        elif isinstance(attr, _ta.ResidueAttr):
+            new.add_TopologyAttr(name, getattr(merged.residues, name))
+    new.add_TopologyAttr("segids", order)
+    new.atoms.positions = merged.atoms.positions
+    if merged.dimensions is not None:
+        new.dimensions = merged.dimensions
+    return new
 
 
 def splice_residues(universe: mda.Universe, rebuilt: mda.Universe,
@@ -155,4 +195,6 @@ def splice_residues(universe: mda.Universe, rebuilt: mda.Universe,
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        return mda.Merge(*groups)
+        merged = mda.Merge(*groups)
+        return regroup_segments(
+            merged, [str(g.segids[0]) for g in groups for _ in g.residues])

@@ -358,10 +358,32 @@ def test_tiling():
                   f"{tiled.atoms.n_atoms} atoms OK")
 
 
+def test_glycolipid_halves_are_trimmed_together():
+    """A glycolipid is a sugar residue bonded to a ceramide residue; trimming
+    whole residues must not keep one half and drop the other."""
+    import numpy as np
+    n = 8
+    u = mda.Universe.empty(n, n_residues=4, n_segments=1,
+                           atom_resindex=np.repeat(np.arange(4), 2),
+                           residue_segindex=np.zeros(4, dtype=int), trajectory=True)
+    u.add_TopologyAttr("names", ["A", "B"] * 4)
+    u.add_TopologyAttr("resnames", ["BGAL", "CER160", "POPC", "POPC"])
+    u.add_TopologyAttr("resids", [1, 2, 3, 4])
+    u.add_TopologyAttr("segids", ["X"])
+    # bonds: within each residue, plus sugar(0) - ceramide(1) across residues
+    u.add_TopologyAttr("bonds", [(0, 1), (2, 3), (4, 5), (6, 7), (1, 2)])
+    assert ME._bonded_partners(u, {0}) == {1}, "dropping the sugar must drop its ceramide"
+    assert ME._bonded_partners(u, {1}) == {0}, "dropping the ceramide must drop its sugar"
+    assert ME._bonded_partners(u, {2}) == set(), "an unbonded lipid takes nobody with it"
+    assert ME._bonded_partners(u, set()) == set()
+    print("a glycolipid's sugar and ceramide are trimmed together OK")
+
+
 def main():
     test_plan_geometry()
     test_footprint()
     test_embed_unifies_segid()
+    test_glycolipid_halves_are_trimmed_together()
     test_real_embed()
     test_tiling()
     print("\nMEMBRANE EMBED OK")
