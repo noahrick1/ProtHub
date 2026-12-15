@@ -15,6 +15,8 @@ allocation details, not app source.
 from __future__ import annotations
 
 import json
+import posixpath
+import shlex
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import List
@@ -79,6 +81,28 @@ def upsert_target(target: ClusterTarget, path: Path | None = None) -> None:
     targets = [t for t in load_targets(path) if t.name != target.name]
     targets.append(target)
     save_targets(targets, path)
+
+
+# Where a resource keeps the container images ProtHub downloaded for it: one ``<name>.sif`` per
+# image, under the target's work directory. Dot-prefixed, like ProtHub's other bookkeeping, so the
+# Runs list never shows it as a job.
+CONTAINER_DIR_NAME = ".prothub_containers"
+
+
+def container_dir(target: ClusterTarget) -> str:
+    """The resource's container folder as a path (``<work_dir>/.prothub_containers``)."""
+    return posixpath.join(target.work_dir, CONTAINER_DIR_NAME)
+
+
+def shell_path(path: str) -> str:
+    """``path`` as one shell word for a generated script: quoted so spaces and metacharacters are
+    safe, but a leading ``~`` still expands (inside quotes the shell would not do it)."""
+    if path == "~" or path.startswith("~/"):
+        rest = path[1:]
+        for ch in ('\\', '"', "$", "`"):
+            rest = rest.replace(ch, "\\" + ch)
+        return f'"$HOME{rest}"'
+    return shlex.quote(path)
 
 
 def generate_cluster_script(target: ClusterTarget, cluster_invocation, *,
@@ -156,6 +180,12 @@ def generate_cluster_script(target: ClusterTarget, cluster_invocation, *,
             lines.append("export SLURM_CPU_BIND=none")
             lines.append("")
         cpu_expr = "${SLURM_CPUS_PER_TASK}"
+
+    if target.work_dir:
+        # Container-backed job kinds run the image downloaded to this folder (see
+        # container_jobkind.invocation_for); every script defines it so they can.
+        lines.append(f"export PROTHUB_CONTAINER_DIR={shell_path(container_dir(target))}")
+        lines.append("")
 
     lines.append(cluster_invocation(target.exec_style, cpu_expr))
     lines.append("")

@@ -1,65 +1,78 @@
-"""Explicit, trackable "pull this container image onto the cluster" step --
-the Jobs tab's own answer to "initiate the download of the container" before
-submitting a real job, so a first real run never silently absorbs a
-multi-minute, invisible download (today's only pull path: the job's own
-``apptainer exec docker://...`` line pulls lazily, on first use, inside the
-submitted job itself, with no visibility into how long that takes).
+"""Downloading a curated container image onto a resource, and finding out which ones are already there.
 
-Deliberately not a ``JobKind`` (core.hpc_jobkind): a pull has no user-facing
-input beyond an image ref, produces no output of its own, and shouldn't
-appear in the job-kind picker. Per explicit design decision, it also
-introduces no new client-side concurrency -- ProtHub has none anywhere today
-(every HPC action blocks the UI thread with a wait-cursor) -- instead the
-pull is sent to the cluster as its own tiny unit of work and tracked exactly
-the way a real job already is: a Slurm job + squeue/sacct for a remote
-target, a local subprocess + poll for a local one.
-``core.container_jobkind.pull_invocation`` supplies the one line it actually
-runs; this module only builds/submits/pushes/reads that tiny unit of work.
+Each resource keeps its images in one folder, ``<work_dir>/.prothub_containers/`` (see
+``hpc_cluster.container_dir``), one ``<name>.sif`` per image. The Jobs tab's job-kind list uses it two ways:
 
-Lives at ``<target.work_dir>/.prothub_image_cache/<sanitized image ref>/``, a
-dot-prefixed sibling of real job folders -- the same "dot-prefixed means
-ProtHub's own bookkeeping, not a job" convention ``.prothub_job_kind``/
-``.prothub_job_id`` already establish for files *inside* one job's own
-folder, extended one level up to this shared cache directory
-(``HpcController._on_refresh_sim_list`` filters dot-prefixed entries out of
-the visible Runs list for exactly this reason).
+* **Which containers are present?** :func:`scan_remote` / :func:`scan_local` list that folder (one
+  directory listing for a remote resource) and report each image as ready, missing, downloading or failed.
+  The Jobs tab runs it whenever the resource changes or connects.
+* **Download one.** :func:`remote_submit` / :func:`local_submit` send a one-line pull to the resource, the
+  same way a real job is sent: a small Slurm job for a remote target (tracked with squeue/sacct, no
+  client-side concurrency), a subprocess for a local one. ``container_jobkind.pull_invocation`` is the line
+  it runs; it writes ``<name>.sif.part`` and renames it to ``<name>.sif`` only when the pull succeeded, so a
+  ``.sif`` that exists is complete. The pull job's own script/log live in ``.pull_<name>/`` inside the
+  container folder.
+
+Jobs then run that file (``container_jobkind.invocation_for(spec)`` with ``spec.use_sif``), so a job never
+pulls on first use.
 """
 from __future__ import annotations
 
 import posixpath
-import re
 import shutil
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional
+from typing import Dict, Optional, Set
 
 from . import container_jobkind as CJ
 from . import hpc as HPC
 from . import hpc_local as HL
-from .hpc_cluster import ClusterTarget, generate_cluster_script
+from .container_jobkind import sanitize_image_ref, sif_name   # re-exported: the image-file naming lives with the invocation
+from .hpc_cluster import ClusterTarget, container_dir, generate_cluster_script
 
-CACHE_DIR_NAME = ".prothub_image_cache"
 PULL_JOB_ID_FILENAME = ".prothub_pull_job_id"
 _SCRIPT_NAME = "pull.sh"
 
+# What a scan reports for one image.
+READY = "ready"          # <name>.sif is in the container folder
+MISSING = "missing"      # not downloaded
+PULLING = "pulling"      # a download is in progress
+FAILED = "failed"        # a download ran but produced no image (detail says why)
 
-def sanitize_image_ref(image_ref: str) -> str:
-    """A safe directory-name fragment for `image_ref` -- every character
-    that isn't alphanumeric/./-/_ becomes '_' (covers the '/' and ':' every
-    real image ref contains, e.g. "ghcr.io/x/y:tag" -> "ghcr.io_x_y_tag")."""
-    return re.sub(r"[^A-Za-z0-9._-]", "_", image_ref)
+_ACTIVE_SLURM_STATES = {"PENDING", "CONFIGURING", "RUNNING", "COMPLETING", "SUSPENDED", "REQUEUED",
+                        "RESIZING", "SIGNALING", "STAGE_OUT"}
 
 
-def _cache_relpath(image_ref: str) -> str:
-    return posixpath.join(CACHE_DIR_NAME, sanitize_image_ref(image_ref))
+def pull_dirname(image_ref: str) -> str:
+    """The folder (inside the container folder) holding one image's pull job: script, job id, log."""
+    return f".pull_{sanitize_image_ref(image_ref)}"
+
+
+def local_container_dir(target: ClusterTarget) -> Path:
+    return Path(container_dir(target))
 
 
 def local_dest_for(target: ClusterTarget, image_ref: str) -> Path:
-    """Where a local-mode pull for `image_ref` lives under `target.work_dir`
-    -- exposed so a caller can check/tail a pull's status (local_log_tail)
-    without having to submit one first."""
-    return Path(target.work_dir) / _cache_relpath(image_ref)
+    """Where a local pull's script and log live -- exposed so a caller can tail its log
+    (:func:`local_log_tail`) without having started one itself."""
+    return local_container_dir(target) / pull_dirname(image_ref)
+
+
+def local_image_path(target: ClusterTarget, image_ref: str) -> Path:
+    return local_container_dir(target) / sif_name(image_ref)
+
+
+@dataclass
+class ContainerState:
+    state: str = MISSING
+    detail: str = ""
+
+
+@dataclass
+class ScanResult:
+    states: Dict[str, ContainerState] = field(default_factory=dict)   # job-kind key -> state
+    error: str = ""                                                    # the folder could not be read
 
 
 @dataclass
@@ -71,16 +84,11 @@ class PullSubmitResult:
 
 
 def remote_submit(client, target: ClusterTarget, image_ref: str) -> PullSubmitResult:
-    """Build, push, and submit a tiny one-line Slurm job that only pulls
-    `image_ref` into this node's own Apptainer/Singularity cache -- the same
-    #SBATCH preamble a real job on `target` would get (via
-    generate_cluster_script), so the pull happens under the same
-    partition/account/GPU-driver conditions the real job will run under, not
-    assumed identical to the login node's. Mirrors
-    HpcController._run_staged_job's own remote branch, minus everything
-    StagePlan-specific that doesn't apply here (no input files, no generated
-    workflow script). Never raises."""
-    remote_dir = posixpath.join(target.work_dir, _cache_relpath(image_ref))
+    """Build, push and submit a one-line Slurm job that downloads `image_ref` into the resource's
+    container folder. It gets the same #SBATCH preamble a real job on `target` would (via
+    generate_cluster_script), so the pull runs under the same partition/account conditions, not
+    assumed identical to the login node's. Never raises."""
+    remote_dir = posixpath.join(container_dir(target), pull_dirname(image_ref))
     script_text = generate_cluster_script(target, CJ.pull_invocation(image_ref))
 
     tmp = Path(tempfile.mkdtemp(prefix="prothub_pull_"))
@@ -93,12 +101,8 @@ def remote_submit(client, target: ClusterTarget, image_ref: str) -> PullSubmitRe
         if not push_res.ok:
             return PullSubmitResult(False, error=push_res.error)
 
-        # _SCRIPT_NAME passed twice: submit_job's own signature always takes
-        # a (cluster_script, workflow_script) pair, but this pull's
-        # invocation (CJ.pull_invocation) never references $1 -- same "the
-        # second argument is unused but still required" shape boltz2's own
-        # real invocation already has (its command embeds a fixed input
-        # filename directly rather than reading $1 either).
+        # _SCRIPT_NAME twice: submit_job always takes a (cluster_script, workflow_script) pair, but the
+        # pull invocation never reads $1.
         submit_res = HPC.submit_job(client, remote_dir, _SCRIPT_NAME, _SCRIPT_NAME)
         if not submit_res.ok:
             return PullSubmitResult(False, error=submit_res.error)
@@ -118,14 +122,10 @@ class PullStatus:
 
 
 def remote_status(client, target: ClusterTarget, image_ref: str) -> PullStatus:
-    """The pull job's current Slurm state (squeue/sacct, via HPC.job_status
-    -- unchanged, same as any real job) plus a tail of its own
-    slurm-<id>.out for a human-readable detail line ("Fetching OCI
-    image...", the real Apptainer output confirmed against Rosa this
-    session) -- no bespoke status.json needed for a single opaque step.
-    "not started" (ok=True) means this image was never submitted for a pull
-    from this target, not an error."""
-    remote_dir = posixpath.join(target.work_dir, _cache_relpath(image_ref))
+    """The pull job's Slurm state (squeue/sacct via HPC.job_status) plus the last line of its own
+    ``slurm-<id>.out`` as a human-readable detail. "not started" (ok=True) means this image was never
+    submitted for a pull from this target, not an error."""
+    remote_dir = posixpath.join(container_dir(target), pull_dirname(image_ref))
     job_id = HPC.read_remote_text(client, posixpath.join(remote_dir, PULL_JOB_ID_FILENAME))
     if not job_id:
         return PullStatus(True, state="not started")
@@ -140,6 +140,69 @@ def remote_status(client, target: ClusterTarget, image_ref: str) -> PullStatus:
     return PullStatus(True, state=job.state or "UNKNOWN", detail=lines[-1] if lines else "")
 
 
+def _state_from_pull(status: PullStatus) -> ContainerState:
+    """A pull job whose image file is not there: still going, or what went wrong."""
+    if not status.ok:
+        return ContainerState(FAILED, f"could not read the download's status: {status.error}")
+    state = status.state.upper()
+    if state == "NOT STARTED":
+        return ContainerState(MISSING)
+    if state in _ACTIVE_SLURM_STATES:
+        return ContainerState(PULLING, status.detail or status.state.lower())
+    if state == "COMPLETED":
+        return ContainerState(FAILED, "the download finished but wrote no image file"
+                              + (f" ({status.detail})" if status.detail else ""))
+    return ContainerState(FAILED, f"{status.state.lower()}" + (f": {status.detail}" if status.detail else ""))
+
+
+def _folder_missing(error: str) -> bool:
+    """A resource that never downloaded anything has no container folder yet: not an error."""
+    low = error.lower()
+    return "no such file" in low or "not found" in low or "does not exist" in low
+
+
+def scan_remote(client, target: ClusterTarget, refs: Dict[str, str]) -> ScanResult:
+    """Which of `refs` (job-kind key -> image ref) are on the resource: one listing of the container
+    folder, plus a status read for an image whose download job exists but whose file does not.
+    Never raises."""
+    listing = HPC.list_remote_dir(client, container_dir(target))
+    error = ""
+    names = {}
+    if listing.ok:
+        names = {e.name: e for e in listing.entries}
+    elif not _folder_missing(listing.error):
+        error = listing.error
+
+    result = ScanResult(error=error)
+    for key, ref in refs.items():
+        entry = names.get(sif_name(ref))
+        if entry is not None and not entry.is_dir:
+            result.states[key] = ContainerState(READY)
+        elif pull_dirname(ref) in names and names[pull_dirname(ref)].is_dir:
+            result.states[key] = _state_from_pull(remote_status(client, target, ref))
+        else:
+            result.states[key] = ContainerState(MISSING)
+    return result
+
+
+def scan_local(target: ClusterTarget, refs: Dict[str, str], active: Optional[Set[str]] = None) -> ScanResult:
+    """Local-mode counterpart of :func:`scan_remote`. `active` is the set of keys whose local pull
+    process is still running (the caller owns those handles). Never raises."""
+    active = active or set()
+    result = ScanResult()
+    for key, ref in refs.items():
+        if local_image_path(target, ref).is_file():
+            result.states[key] = ContainerState(READY)
+        elif key in active:
+            result.states[key] = ContainerState(PULLING, local_log_tail(local_dest_for(target, ref)))
+        elif (local_dest_for(target, ref) / "local_run.log").exists():
+            tail = local_log_tail(local_dest_for(target, ref))
+            result.states[key] = ContainerState(FAILED, tail or "the download did not finish")
+        else:
+            result.states[key] = ContainerState(MISSING)
+    return result
+
+
 @dataclass
 class LocalPullResult:
     ok: bool
@@ -149,11 +212,8 @@ class LocalPullResult:
 
 
 def local_submit(target: ClusterTarget, image_ref: str) -> LocalPullResult:
-    """Local-mode counterpart to remote_submit -- launches the same
-    single-line pull script as a background subprocess via the existing
-    hpc_local.run_local, tracked by the caller exactly like a local job but
-    through its own separate state (HpcController's `_image_pull_proc`/
-    `_image_pull_timer`, not the real-job ones -- see hpc_controller.py)."""
+    """Local-mode counterpart to remote_submit: the same one-line pull as a background subprocess via
+    hpc_local.run_local, tracked by the caller (HpcController) through its own handle."""
     dest = local_dest_for(target, image_ref)
     dest.mkdir(parents=True, exist_ok=True)
     script_text = generate_cluster_script(target, CJ.pull_invocation(image_ref))
@@ -168,13 +228,9 @@ def local_submit(target: ClusterTarget, image_ref: str) -> LocalPullResult:
 
 
 def local_log_tail(dest: Path) -> str:
-    """Last non-empty line of a local pull's own log (hpc_local.run_local's
-    "local_run.log") -- "" if the pull was never started from this target.
-    Whether it's still running vs. finished is for the caller to track via
-    its own subprocess handle (poll()/returncode), the same way
-    HpcController._on_sim_local_tick already does for a real local job --
-    a plain log tail can't distinguish "still going" from "finished" on its
-    own the way a remote Slurm state can."""
+    """Last non-empty line of a local pull's log (hpc_local.run_local's "local_run.log"); "" if none.
+    Whether it is still running is for the caller to say from its subprocess handle -- a log tail alone
+    cannot tell "still going" from "finished"."""
     log_path = dest / "local_run.log"
     if not log_path.exists():
         return ""

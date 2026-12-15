@@ -161,6 +161,7 @@ def _plan_stage(project: GromacsProject, target) -> JK.StagePlan:
         image_ref=GROMACS_IMAGE_REF,
         command='/opt/gromacs/entrypoint.sh "$1"',
         env={"GROMACS_VARIANT": "cuda" if target.exec_style == "gpu" else "cpu"},
+        use_sif=True,
     )
     return JK.StagePlan(
         warnings=warnings,

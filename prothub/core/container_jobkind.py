@@ -34,11 +34,24 @@ SIF image" rather than re-pulling).
 """
 from __future__ import annotations
 
+import re
 import shlex
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Tuple
 
 from . import hpc_jobkind as JK
+
+def sanitize_image_ref(image_ref: str) -> str:
+    """A safe file-name fragment for `image_ref`: every character that is not alphanumeric, '.', '-'
+    or '_' becomes '_' (covers the '/' and ':' every real ref has: "ghcr.io/x/y:tag" ->
+    "ghcr.io_x_y_tag")."""
+    return re.sub(r"[^A-Za-z0-9._-]", "_", image_ref)
+
+
+def sif_name(image_ref: str) -> str:
+    """The file a downloaded `image_ref` is stored as in the resource's container folder."""
+    return f"{sanitize_image_ref(image_ref)}.sif"
+
 
 _RUNTIME_DETECT = 'CONTAINER_RUNTIME=$(command -v apptainer || command -v singularity)'
 
@@ -55,6 +68,11 @@ class ContainerJobSpec:
                                                           # simple string baked into a job kind's own
                                                           # module rather than something that has to be
                                                           # assembled with shell-quoting per invocation.
+    # True: run the image downloaded to the resource's container folder ($PROTHUB_CONTAINER_DIR,
+    # defined by every generated cluster script) instead of pulling `docker://<ref>` at run time.
+    # For the curated kinds, whose image the Jobs tab downloads ahead of time; the free-typed
+    # generic container job has no download step and still pulls from the registry when it runs.
+    use_sif: bool = False
 
 
 def invocation_for(spec: ContainerJobSpec) -> Callable[[str, str], str]:
@@ -78,7 +96,10 @@ def invocation_for(spec: ContainerJobSpec) -> Callable[[str, str], str]:
     for k, v in spec.env.items():
         parts.append(f"--env {k}={shlex.quote(v)}")
     parts.extend(f"--bind {b}" for b in spec.bind_paths)
-    parts.append(f"docker://{spec.image_ref}")
+    if spec.use_sif:
+        parts.append(f'"$PROTHUB_CONTAINER_DIR/{sif_name(spec.image_ref)}"')
+    else:
+        parts.append(f"docker://{spec.image_ref}")
     parts.append(spec.command)
     exec_line = " ".join(parts)
 
@@ -89,21 +110,22 @@ def invocation_for(spec: ContainerJobSpec) -> Callable[[str, str], str]:
 
 
 def pull_invocation(image_ref: str) -> Callable[[str, str], str]:
-    """A ``cluster_invocation`` callable (same shape as :func:`invocation_for`'s
-    own, ``exec_style``/``cpu_expr`` unused for the same reason) that only
-    pulls `image_ref` into the node's own Apptainer/Singularity cache,
-    without running anything from it -- for the Jobs tab's explicit "Pull
-    image" action (see core.image_pull), which sends this to the cluster as
-    its own tiny job rather than making a user's real run absorb a first-use
-    download with no visibility. ``--nv`` (see invocation_for's own comment)
-    is included so the pull happens under the same driver conditions a real
-    GPU job would get; a bare ``true`` after ``exec`` is enough to force
-    Apptainer's OCI-blob-to-SIF conversion and populate its cache with no
-    output file of its own to manage."""
-    exec_line = f'"$CONTAINER_RUNTIME" exec --nv docker://{image_ref} true'
+    """A ``cluster_invocation`` callable (same shape as :func:`invocation_for`'s own) that downloads
+    `image_ref` as ``$PROTHUB_CONTAINER_DIR/<name>.sif`` -- the file the Jobs tab looks for to decide
+    whether a container is on the resource, and the one a job then runs. It is written as ``.part``
+    and renamed only once the pull succeeded, so the ``.sif`` existing means the image is complete
+    (a failed or interrupted pull leaves no ``.sif`` behind)."""
+    name = sif_name(image_ref)
+    lines = [
+        _RUNTIME_DETECT,
+        'mkdir -p "$PROTHUB_CONTAINER_DIR"',
+        f'SIF="$PROTHUB_CONTAINER_DIR/{name}"',
+        f'"$CONTAINER_RUNTIME" pull --force "$SIF.part" docker://{image_ref} '
+        '&& mv -f "$SIF.part" "$SIF" || { rm -f "$SIF.part"; exit 1; }',
+    ]
 
     def _invocation(exec_style: str, cpu_expr: str) -> str:
-        return "\n".join([_RUNTIME_DETECT, exec_line])
+        return "\n".join(lines)
 
     return _invocation
 

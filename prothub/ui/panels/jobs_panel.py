@@ -79,6 +79,7 @@ from prothub.core import hpc as HPC
 from prothub.core import hpc_cluster as HC
 from prothub.core.hpc_cluster import ClusterTarget
 from prothub.ui.collapsible_section import CollapsibleSection
+from prothub.ui.job_kind_list import JobKindList
 from prothub.ui.help_button import HelpButton
 from prothub.ui.no_scroll_widgets import NoScrollComboBox, NoScrollSpinBox
 from prothub.ui.section import section_box
@@ -682,8 +683,8 @@ class JobsPanel(QGroupBox):
     stageMoveRequested = Signal(int, bool)                      # index, move_up
 
     targetChanged = Signal()
-    pullContainerRequested = Signal(str)            # job-kind key
-    refreshContainerStatusRequested = Signal(str)   # job-kind key
+    downloadContainerRequested = Signal(str)        # job-kind key whose container to download to the resource
+    refreshContainersRequested = Signal()           # re-check which containers the resource has
     boltz2UseCurrentStructureRequested = Signal()   # export the selected structure as the Boltz-2 template
     gromacsPrepareRequested = Signal(object)        # list of stage kinds to render .mdp files for
     gromacsDeleteBundleRequested = Signal(str)      # bundle name
@@ -763,32 +764,6 @@ class JobsPanel(QGroupBox):
         rllay.addWidget(self.change_work_dir_btn)
 
         lay.addWidget(res_login_box)
-
-        # =================================================== Containers
-        # Right under the login it belongs to -- pulling is resource-
-        # specific (a pull job runs on whatever's connected above), so it
-        # has no meaning before a target is picked, same reasoning "Runs"
-        # below already sits here rather than down by the job-kind config.
-        # Built generically from whatever core.hpc_jobkind's registry
-        # reports (see set_container_options(), called once by
-        # HpcController at startup) -- this panel has no import of
-        # hpc_jobkind itself, same "thin view" convention the job-kind
-        # picker's own set_job_kind_options() already establishes, so a
-        # third curated container needs no change here at all.
-        self._container_cards: Dict[str, dict] = {}
-        containers_box = QWidget()
-        colay = QVBoxLayout(containers_box)
-        colay.setContentsMargins(0, 0, 0, 0)
-        colay.addWidget(_hdr(
-            "Containers", "Pull a container image onto the connected "
-            "resource ahead of time, so running a job below doesn't "
-            "silently absorb a first-use download with no visibility into "
-            "how long it'll take. Not required either way -- a job pulls "
-            "its own image on first use if it isn't already cached."))
-        self._containers_cards_layout = QVBoxLayout()
-        colay.addLayout(self._containers_cards_layout)
-        self.containers_section = CollapsibleSection("Containers", containers_box, expanded=True)
-        lay.addWidget(self.containers_section)
 
         # ========================================================== Runs
         # The status list of submitted jobs -- right under the login it
@@ -870,16 +845,13 @@ class JobsPanel(QGroupBox):
         # section below means -- always visible, not inside a
         # CollapsibleSection like the settings groups it governs (mirrors
         # system_build_panel.py's own build-target picker exactly).
-        kind_row = QWidget()
-        kind_lay = QHBoxLayout(kind_row)
-        kind_lay.setContentsMargins(0, 0, 0, 0)
-        kind_lay.addWidget(QLabel("Job kind:"))
-        self.job_kind_combo = NoScrollComboBox()
-        self.job_kind_combo.setToolTip("What kind of job to configure and run.")
-        self.job_kind_combo.currentIndexChanged.connect(
-            lambda _i: self.jobKindChanged.emit(self.current_job_kind()))
-        kind_lay.addWidget(self.job_kind_combo, 1)
-        cfg_lay.addWidget(kind_row)
+        # A list, not a combo: each row carries its own Download button, and a kind whose container
+        # is not on the connected resource is grey and cannot be selected (see ui/job_kind_list.py).
+        self.job_kind_list = JobKindList()
+        self.job_kind_list.kindChanged.connect(lambda key: self.jobKindChanged.emit(key or self.current_job_kind()))
+        self.job_kind_list.downloadRequested.connect(self.downloadContainerRequested.emit)
+        self.job_kind_list.refreshRequested.connect(self.refreshContainersRequested.emit)
+        cfg_lay.addWidget(self.job_kind_list)
 
         # -- job name: kept outside every collapsible section, since it's
         # the one thing relevant regardless of which section or job kind is
@@ -1318,79 +1290,28 @@ class JobsPanel(QGroupBox):
             widget.setVisible(kind in kinds)
 
     def set_job_kind_options(self, options: list, current: str = "") -> None:
-        """Populate the job-kind picker with ``[(key, label, tooltip), ...]``
-        -- same "list it anyway, disabled, with the reason" convention as
-        set_build_target_options()."""
-        self.job_kind_combo.blockSignals(True)
-        self.job_kind_combo.clear()
-        for i, (key, label, tooltip) in enumerate(options):
-            self.job_kind_combo.addItem(label, key)
-            self.job_kind_combo.setItemData(i, tooltip, Qt.ToolTipRole)
-            if not tooltip.startswith("unavailable"):
-                continue
-            item = self.job_kind_combo.model().item(i)
-            if item is not None:
-                item.setEnabled(False)
-        if current:
-            idx = self.job_kind_combo.findData(current)
-            if idx >= 0:
-                self.job_kind_combo.setCurrentIndex(idx)
-        self.job_kind_combo.blockSignals(False)
+        """Populate the job-kind list with ``[(key, label, tooltip, needs_container), ...]`` (``needs_container``
+        is optional, default False). A tooltip starting "unavailable" lists the kind but keeps it disabled."""
+        rows = []
+        for opt in options:
+            key, label, tooltip = opt[0], opt[1], opt[2]
+            needs_container = bool(opt[3]) if len(opt) > 3 else False
+            rows.append((key, label, tooltip, needs_container, not tooltip.startswith("unavailable")))
+        self.job_kind_list.set_kinds(rows, current)
 
     def current_job_kind(self) -> str:
         """The selected job-kind key, e.g. "namd"."""
-        return self.job_kind_combo.currentData() or "namd"
+        return self.job_kind_list.current_key() or "namd"
 
-    def set_container_options(self, options: list) -> None:
-        """Build one card per curated container -- ``[(key, label,
-        description, image_ref), ...]``, sourced from core.hpc_jobkind's
-        registry by HpcController (see _container_options()), called once
-        at startup since which kinds are registered never changes at
-        runtime. Same "this panel has no idea what a JobKind is" boundary
-        set_job_kind_options() already keeps -- a plain list in, generic
-        card-building here."""
-        while self._containers_cards_layout.count():
-            item = self._containers_cards_layout.takeAt(0)
-            widget = item.widget()
-            if widget is not None:
-                widget.deleteLater()
-        self._container_cards = {}
+    def select_job_kind(self, key: str) -> bool:
+        """Select `key` if it exists and is selectable (its container is on the resource)."""
+        return self.job_kind_list.select(key)
 
-        for i, (key, label, description, image_ref) in enumerate(options):
-            if i > 0:
-                line = QFrame()
-                line.setFrameShape(QFrame.HLine)
-                self._containers_cards_layout.addWidget(line)
-            # A plain QWidget, not a QGroupBox -- see job_config_box's own
-            # comment above for why every section in this panel avoids a
-            # QGroupBox's real, nonzero border/margin at this dock's hard
-            # 340px minimum width.
-            box = QWidget()
-            blay = QVBoxLayout(box)
-            blay.setContentsMargins(0, 0, 0, 0)
-            blay.addWidget(_hdr(label, description))
-            image_label = QLabel(image_ref)
-            image_label.setWordWrap(True)
-            image_label.setStyleSheet("color: #9aa0a6;")
-            blay.addWidget(image_label)
-            status_label = QLabel("not yet checked")
-            status_label.setWordWrap(True)
-            blay.addWidget(status_label)
-            btn_row = QHBoxLayout()
-            pull_btn = QPushButton("Pull")
-            pull_btn.clicked.connect(lambda _checked=False, k=key: self.pullContainerRequested.emit(k))
-            btn_row.addWidget(pull_btn)
-            refresh_btn = QPushButton("Refresh")
-            refresh_btn.clicked.connect(lambda _checked=False, k=key: self.refreshContainerStatusRequested.emit(k))
-            btn_row.addWidget(refresh_btn)
-            blay.addLayout(btn_row)
-            self._containers_cards_layout.addWidget(box)
-            self._container_cards[key] = {"status_label": status_label}
-
-    def set_container_status(self, key: str, text: str) -> None:
-        card = self._container_cards.get(key)
-        if card is not None:
-            card["status_label"].setText(text)
+    def set_container_states(self, states, can_download: bool = False, unknown_reason: str = "",
+                             folder: str = "") -> None:
+        """What the connected resource has, per kind that needs a container: ``{key: (state, detail)}``
+        with state "ready" / "missing" / "pulling" / "failed", or ``None`` when nothing is known yet."""
+        self.job_kind_list.set_container_states(states, can_download, unknown_reason, folder)
 
     def set_run_verb(self, verb: str) -> None:
         """Relabel the "Run simulation"/"Run container job"/... button to

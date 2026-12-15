@@ -122,6 +122,7 @@ def _namd_invocation(exec_style: str, cpu_expr: str) -> str:
         image_ref=NAMD_IMAGE_REF,
         command='/opt/namd/entrypoint.sh "$1"',
         env={"NAMDEXECUTION": namdexecution, "NAMD_VARIANT": variant},
+        use_sif=True,
     )
     return CJ.invocation_for(spec)(exec_style, cpu_expr)
 

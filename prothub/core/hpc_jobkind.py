@@ -118,17 +118,12 @@ class JobKind:
     validate_project: Callable[[object], List[str]]
     plan_stage: Callable[[object, object], StagePlan]   # (project, ClusterTarget) -> StagePlan
     outputs: List[JobOutputSpec] = field(default_factory=list)
-    # The fixed, curated container image this kind's own job always runs
-    # inside (e.g. NAMD_IMAGE_REF) -- None means this kind has no single
-    # offered image to list in the Jobs tab's "Containers" section, either
-    # because it isn't container-backed at all or (the generic "container"
-    # kind's own case) its image is arbitrary and typed per-project by the
-    # user rather than a fixed thing ProtHub curates and offers. That
-    # section (jobs_panel.py's set_container_options(), driven by
-    # HpcController._container_options()/core.image_pull) iterates every
-    # registered kind with image_ref set to build its list of pullable
-    # containers, the same way `outputs` already lets job_status.py stay
-    # generic over however many kinds are registered.
+    # The fixed, curated container image this kind's own job always runs inside (e.g. NAMD_IMAGE_REF).
+    # Set, the kind gets a Download button in the Jobs tab's job-kind list and stays locked until that
+    # image is in the connected resource's container folder (core.image_pull; HpcController scans the
+    # folder on connect via _container_refs()). Its spec must set ContainerJobSpec.use_sif so the job runs
+    # the downloaded file. None means the kind has no single fixed image: it is not container-backed at
+    # all, or (the generic "container" kind) its image is typed per project, and it is always selectable.
     image_ref: Optional[str] = None
 
 

@@ -43,13 +43,13 @@ def phase_namd_export():
         win = MainWindow()
         jp = win.jobs_panel
 
-        jp.job_kind_combo.setCurrentIndex(jp.job_kind_combo.findData("namd"))
+        assert jp.select_job_kind("namd")
         app.processEvents()
         assert not jp.export_folder_btn.isHidden(), "Export button missing for the NAMD kind"
-        jp.job_kind_combo.setCurrentIndex(jp.job_kind_combo.findData("gromacs"))
+        assert jp.select_job_kind("gromacs")
         app.processEvents()
         assert jp.export_folder_btn.isHidden(), "Export button leaked into another job kind"
-        jp.job_kind_combo.setCurrentIndex(jp.job_kind_combo.findData("namd"))
+        assert jp.select_job_kind("namd")
 
         # incomplete project -> validation message, nothing written
         jp.set_sim_name("exp1")
@@ -85,9 +85,10 @@ def phase_namd_export():
         assert win.ctx._job_local_proc is None, "export must not launch anything"
         assert not win.ctx._job_project.bare_host, "export flag leaked into the session project"
 
-        # Without a user-built image: NAMD isn't offered under Containers, and
+        # Without a user-built image: NAMD has no container to download (no Download button), and
         # Run explains why instead of trying to run an unpublished image.
-        assert "namd" not in [o[0] for o in HCTL._container_options()], HCTL._container_options()
+        assert "namd" not in HCTL._container_refs(), HCTL._container_refs()
+        assert not jp.job_kind_list.row_info("namd")["button_visible"]
         assert win.jobs_panel.current_job_kind() == "namd"
         shown = []
         QMessageBox.information = staticmethod(lambda *a, **k: shown.append(a[2]))

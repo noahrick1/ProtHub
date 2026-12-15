@@ -333,7 +333,7 @@ def test_cluster_script_generation() -> None:
             partition="gpu-part", walltime="1-00:00:00", nodes=1,
             ntasks_per_node=1, cpus_per_task=16, gpus="H100:1" if style == "gpu" else "",
             modules=["gcc/11.5.0", "openmpi/4.1.7"],
-            exec_style=style,
+            exec_style=style, work_dir="/scratch/me",
         )
         text = HC.generate_cluster_script(target, NJ._namd_invocation)
         assert "#SBATCH --time=1-00:00:00" in text
@@ -343,7 +343,10 @@ def test_cluster_script_generation() -> None:
         assert "command -v apptainer || command -v singularity" in text
         assert f"--env NAMDEXECUTION={shlex.quote(expected_namdexecution)}" in text
         assert f"--env NAMD_VARIANT={expected_variant}" in text
-        assert f"docker://{NJ.NAMD_IMAGE_REF}" in text
+        # the job runs the image downloaded to the resource's container folder, not a lazy docker:// pull
+        assert "export PROTHUB_CONTAINER_DIR=/scratch/me/.prothub_containers" in text
+        assert f'"$PROTHUB_CONTAINER_DIR/{CJ.sif_name(NJ.NAMD_IMAGE_REF)}"' in text
+        assert "docker://" not in text
         assert '/opt/namd/entrypoint.sh "$1"' in text
     print("cluster script generation OK (all 3 exec styles, containerized, one image + NAMD_VARIANT)")
 
@@ -357,7 +360,7 @@ def test_local_cluster_script_generation() -> None:
     target = HC.ClusterTarget(
         name="workstation", host_alias="", cpus_per_task=8,
         exec_style="single_node", modules=["apptainer/1.3.0"],
-        is_local=True,
+        is_local=True, work_dir="/tmp/prothub_work",
     )
     text = HC.generate_cluster_script(target, NJ._namd_invocation)
     assert "#SBATCH" not in text
@@ -365,7 +368,8 @@ def test_local_cluster_script_generation() -> None:
     assert f"--env NAMDEXECUTION={shlex.quote('namd3 +p8')}" in text
     assert "--env NAMD_VARIANT=cpu" in text
     assert "module load apptainer/1.3.0" in text
-    assert f"docker://{NJ.NAMD_IMAGE_REF}" in text
+    assert "export PROTHUB_CONTAINER_DIR=/tmp/prothub_work/.prothub_containers" in text
+    assert f'"$PROTHUB_CONTAINER_DIR/{CJ.sif_name(NJ.NAMD_IMAGE_REF)}"' in text
 
     # No modules configured -> no "module purge"/"module load" lines at all
     # (unlike a Slurm target, which always purges regardless).
@@ -381,11 +385,13 @@ def test_namd_container_invocation() -> None:
     --env NAMD_VARIANT=... instead -- a real behavioral choice, not just
     string templating, so it gets its own direct check beyond the full
     cluster-script text match above."""
-    assert NJ._namd_invocation("single_node", "4").count("docker://" + NJ.NAMD_IMAGE_REF) == 1
+    sif_ref = f'"$PROTHUB_CONTAINER_DIR/{CJ.sif_name(NJ.NAMD_IMAGE_REF)}"'
+    assert NJ._namd_invocation("single_node", "4").count(sif_ref) == 1
+    assert "docker://" not in NJ._namd_invocation("single_node", "4")
     assert "NAMD_VARIANT=cpu" in NJ._namd_invocation("single_node", "4")
     assert "NAMD_VARIANT=cpu" in NJ._namd_invocation("multi_node_mpi", "4")
     assert "NAMD_VARIANT=cuda" in NJ._namd_invocation("gpu", "4")
-    assert "docker://" + NJ.NAMD_IMAGE_REF in NJ._namd_invocation("gpu", "4")
+    assert sif_ref in NJ._namd_invocation("gpu", "4")
     print("NAMD container invocation OK (one image, CPU vs. GPU variant selection)")
 
 
@@ -1240,19 +1246,19 @@ def test_job_kind_image_ref() -> None:
 
 
 def test_image_pull_module() -> None:
-    """Pure string-building (sanitize_image_ref, container_jobkind.pull_
-    invocation) plus a full fake-client round trip through remote_submit ->
-    remote_status -- the actual new "send a tiny job to the cluster, then
-    poll it" mechanism image_pull.py adds in place of any new client-side
-    concurrency, exercised against a fake client (no network) so this suite
-    stays runnable everywhere; the real thing (a real pull job actually
-    completing on a real GPU partition) was proven directly against Rosa
-    this session."""
+    """Downloading a curated image into the resource's container folder, and scanning that folder for
+    what is already there. Exercised against a fake SSH client (no network) so the suite runs
+    everywhere; the real Slurm pull job was proven directly against Rosa earlier."""
     assert IP.sanitize_image_ref("ghcr.io/x/y:tag") == "ghcr.io_x_y_tag"
+    assert CJ.sif_name("ghcr.io/x/y:tag") == "ghcr.io_x_y_tag.sif"
 
+    # The pull writes <name>.sif.part and renames it only on success: a .sif that exists is complete.
     line = CJ.pull_invocation("ghcr.io/x/y:tag")("single_node", "4")
     assert "command -v apptainer || command -v singularity" in line
-    assert '"$CONTAINER_RUNTIME" exec --nv docker://ghcr.io/x/y:tag true' in line
+    assert 'mkdir -p "$PROTHUB_CONTAINER_DIR"' in line
+    assert 'SIF="$PROTHUB_CONTAINER_DIR/ghcr.io_x_y_tag.sif"' in line
+    assert '"$CONTAINER_RUNTIME" pull --force "$SIF.part" docker://ghcr.io/x/y:tag' in line
+    assert '&& mv -f "$SIF.part" "$SIF"' in line and 'rm -f "$SIF.part"; exit 1' in line
 
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
@@ -1262,13 +1268,21 @@ def test_image_pull_module() -> None:
             "sbatch": ("Submitted batch job 123\n", 0),
             "squeue": ("RUNNING\n", 0),
         })
+        refs = {"gromacs": "ghcr.io/x/y:tag", "boltz2": "ghcr.io/other:tag"}
+
+        # No container folder at all on a fresh resource: everything is "missing", and that is not an error.
+        fresh = IP.scan_remote(client, target, refs)
+        assert fresh.error == "", fresh.error
+        assert {k: v.state for k, v in fresh.states.items()} == {"gromacs": IP.MISSING, "boltz2": IP.MISSING}
 
         submit_res = IP.remote_submit(client, target, "ghcr.io/x/y:tag")
         assert submit_res.ok, submit_res.error
         assert submit_res.job_id == "123"
-        pushed_dir = root / "work" / ".prothub_image_cache" / "ghcr.io_x_y_tag"
+        pushed_dir = root / "work" / ".prothub_containers" / ".pull_ghcr.io_x_y_tag"
         assert (pushed_dir / "pull.sh").exists()
-        assert "docker://ghcr.io/x/y:tag true" in (pushed_dir / "pull.sh").read_text()
+        script = (pushed_dir / "pull.sh").read_text()
+        assert "export PROTHUB_CONTAINER_DIR=/work/.prothub_containers" in script
+        assert "docker://ghcr.io/x/y:tag" in script
         assert (pushed_dir / ".prothub_pull_job_id").read_text().strip() == "123"
 
         (pushed_dir / "slurm-123.out").write_text(
@@ -1278,12 +1292,69 @@ def test_image_pull_module() -> None:
         assert status.state == "RUNNING"
         assert status.detail == "INFO:    Fetching OCI image...", status.detail
 
-        # An image never submitted for a pull from this target is "not
-        # started", not an error -- read_remote_text's own missing-file
-        # convention (None) propagates through cleanly.
+        # An image never submitted for a pull is "not started", not an error.
         never_pulled = IP.remote_status(client, target, "ghcr.io/other:tag")
         assert never_pulled.ok and never_pulled.state == "not started"
-    print("image_pull module OK (sanitize_image_ref, pull_invocation, remote submit+status round trip)")
+
+        # Scan: a download in flight is "pulling" (with the last log line), the other is still missing.
+        running = IP.scan_remote(client, target, refs)
+        assert running.states["gromacs"].state == IP.PULLING, running.states
+        assert "Fetching OCI image" in running.states["gromacs"].detail
+        assert running.states["boltz2"].state == IP.MISSING
+
+        # The pull finishes and the .sif appears: "ready" wins over the job's own state.
+        (root / "work" / ".prothub_containers" / "ghcr.io_x_y_tag.sif").write_text("sif")
+        done = IP.scan_remote(client, target, refs)
+        assert done.states["gromacs"].state == IP.READY and done.states["boltz2"].state == IP.MISSING
+
+        # A job that ended without writing the image is a failure the user can retry, with the reason.
+        (root / "work" / ".prothub_containers" / "ghcr.io_x_y_tag.sif").unlink()
+        client._responses["squeue"] = ("FAILED\n", 0)
+        failed = IP.scan_remote(client, target, refs)
+        assert failed.states["gromacs"].state == IP.FAILED, failed.states
+        assert "failed" in failed.states["gromacs"].detail.lower()
+        client._responses["squeue"] = ("COMPLETED\n", 0)
+        no_file = IP.scan_remote(client, target, refs)
+        assert no_file.states["gromacs"].state == IP.FAILED and "no image file" in no_file.states["gromacs"].detail
+    print("image_pull module OK (sif naming, atomic pull script, container-folder scan: missing/pulling/ready/failed)")
+
+
+def test_container_folder_scripts_and_local_scan() -> None:
+    """The container folder in generated scripts (``~`` must still expand, odd characters must be
+    quoted), the generic container job keeping its lazy pull, and the local scan."""
+    home = HC.ClusterTarget(name="h", host_alias="h", work_dir="~/runs")
+    assert 'export PROTHUB_CONTAINER_DIR="$HOME/runs/.prothub_containers"' in HC.generate_cluster_script(
+        home, lambda *_: "true")
+    spaced = HC.ClusterTarget(name="s", host_alias="s", work_dir="/data/my runs")
+    assert "export PROTHUB_CONTAINER_DIR='/data/my runs/.prothub_containers'" in HC.generate_cluster_script(
+        spaced, lambda *_: "true")
+    no_dir = HC.ClusterTarget(name="n", host_alias="n")
+    assert "PROTHUB_CONTAINER_DIR" not in HC.generate_cluster_script(no_dir, lambda *_: "true")
+
+    # the free-typed generic container job still pulls lazily from the registry
+    line = CJ.invocation_for(CJ.ContainerJobSpec(image_ref="ghcr.io/x/y:1", command="run"))("single_node", "4")
+    assert "docker://ghcr.io/x/y:1" in line and "PROTHUB_CONTAINER_DIR" not in line
+
+    with tempfile.TemporaryDirectory() as td:
+        target = HC.ClusterTarget(name="local", host_alias="", is_local=True, work_dir=td)
+        refs = {"gromacs": "ghcr.io/x/g:1", "boltz2": "ghcr.io/x/b:1", "namd": "ghcr.io/x/n:1"}
+        scan = IP.scan_local(target, refs)
+        assert {k: v.state for k, v in scan.states.items()} == {k: IP.MISSING for k in refs}
+        cdir = Path(td) / ".prothub_containers"
+        cdir.mkdir()
+        (cdir / CJ.sif_name("ghcr.io/x/g:1")).write_text("sif")
+        # a running pull is "pulling"; one that left a log but no image is "failed" with its last line
+        pull_b = cdir / ".pull_ghcr.io_x_b_1"
+        pull_b.mkdir()
+        (pull_b / "local_run.log").write_text("FATAL: pull failed\n")
+        pull_n = cdir / ".pull_ghcr.io_x_n_1"
+        pull_n.mkdir()
+        (pull_n / "local_run.log").write_text("Fetching OCI image...\n")
+        scan = IP.scan_local(target, refs, active={"namd"})
+        assert scan.states["gromacs"].state == IP.READY
+        assert scan.states["boltz2"].state == IP.FAILED and scan.states["boltz2"].detail == "FATAL: pull failed"
+        assert scan.states["namd"].state == IP.PULLING and "Fetching" in scan.states["namd"].detail
+    print("container folder scripts + local scan OK (~ expands, quoting, lazy generic job, ready/pulling/failed)")
 
 
 def test_local_image_pull() -> None:
@@ -1562,6 +1633,7 @@ def main() -> None:
     test_job_kind_image_ref()
     test_namd_export_and_fep_script_gating()
     test_image_pull_module()
+    test_container_folder_scripts_and_local_scan()
     test_local_image_pull()
     test_delete_remote_dir()
     test_real_ssh_smoke()

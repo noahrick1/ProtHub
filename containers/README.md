@@ -229,14 +229,23 @@ this pattern hit once, not a hypothetical).
 — a missing file means "not started yet" (`state="unknown"`), never an
 error, so a queued-but-not-launched job reads correctly with nothing tool-kind-specific.
 
-### Getting a "Pull" button for free
+### Getting a "Download" button for free
 
-Set `JobKind.image_ref` to your image's fixed ref and the Jobs tab's
-Containers section automatically grows a pull/status card for it — every
-registered kind with `image_ref` set is iterated generically
-(`HpcController._container_options()`); nothing to build. Leave it `None`
-only for a kind with no single fixed image of its own (the generic
-"container" kind — the image is arbitrary and user-typed per project).
+Set `JobKind.image_ref` to your image's fixed ref, and set `use_sif=True` on the `ContainerJobSpec` your
+`plan_stage` builds. The kind then gets a **Download** button in the Jobs tab's job-kind list, and stays
+grey and unselectable until its image is on the connected resource. Every registered kind with `image_ref`
+is handled generically (`HpcController._container_refs()`); nothing to build.
+
+How it works (`core/image_pull.py`): each resource keeps its images in `<work_dir>/.prothub_containers/`,
+one `<name>.sif` per image (the name is the sanitized image ref). Connecting to a resource, or switching
+resource or work directory, lists that folder and shows which images are there. **Download** submits a
+one-line pull to the resource (a small Slurm job on a cluster, a subprocess locally) that writes
+`<name>.sif.part` and renames it to `<name>.sif` only when the pull succeeded, so an existing `.sif` is a
+complete image; while it runs, the row shows its progress. A job then runs that file
+(`"$PROTHUB_CONTAINER_DIR/<name>.sif"`, with the variable defined by every generated cluster script), so it
+never pulls at run time. Leave `image_ref` as `None` only for a kind with no single fixed image of its own
+(the generic "container" kind: the image is user-typed per project, has no download step, and is always
+selectable).
 
 ## 6. UI wiring — only if the tool needs its own inputs
 

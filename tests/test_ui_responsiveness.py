@@ -52,23 +52,24 @@ def phase_responsive_jobs_tab():
         jp.current_cluster_target = lambda: target
         jp.resource_client = lambda: object()
 
-        # -- container status refresh: one slow SSH call
-        shown = {}
-        jp.set_container_status = lambda key, text: shown.__setitem__(key, text)
+        # -- checking the resource's container folder (runs on connect): a slow SSH listing
+        applied = {}
+        jp.set_container_states = lambda states, can_download=False, unknown_reason="", folder="": applied.update(
+            states=states, can=can_download)
 
-        def slow_status(client, tgt, image_ref):
+        def slow_scan(client, tgt, refs):
             time.sleep(1.5)
-            return types.SimpleNamespace(ok=True, state="pulled", detail="")
-        orig = HCTL.IP.remote_status
-        HCTL.IP.remote_status = slow_status
+            return HCTL.IP.ScanResult(states={k: HCTL.IP.ContainerState(HCTL.IP.READY) for k in refs})
+        orig = HCTL.IP.scan_remote
+        HCTL.IP.scan_remote = slow_scan
         try:
             with Beat() as b:
-                ctl._on_refresh_container_status("boltz2")
+                ctl._refresh_container_states()
         finally:
-            HCTL.IP.remote_status = orig
-        assert shown.get("boltz2") == "pulled", shown
+            HCTL.IP.scan_remote = orig
+        assert applied.get("states", {}).get("boltz2") == ("ready", "") and applied["can"], applied
         assert b.elapsed >= 1.4 and b.max_gap() < 0.3, (b.elapsed, b.max_gap())
-        print(f"CONTAINER STATUS REFRESH STAYS RESPONSIVE OK (longest UI gap {b.max_gap() * 1000:.0f} ms over {b.elapsed:.1f}s)")
+        print(f"CONTAINER FOLDER CHECK STAYS RESPONSIVE OK (longest UI gap {b.max_gap() * 1000:.0f} ms over {b.elapsed:.1f}s)")
 
         # -- simulation list: a listing plus slow per-entry status lookups
         runs = {}

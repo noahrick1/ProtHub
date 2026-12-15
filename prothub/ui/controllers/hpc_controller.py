@@ -45,6 +45,7 @@ from prothub.core import namd_jobkind as NJ
 from prothub.core import sim_prepare as SP
 from prothub.core import hpc as HPC
 from prothub.core import hpc_engine as HE
+from prothub.core.hpc_cluster import container_dir
 from prothub.core import hpc_jobkind as JK
 from prothub.core import hpc_local as HL
 from prothub.core import hpc_workflow as HW
@@ -62,7 +63,7 @@ from prothub.ui.background import run_blocking
 
 
 def _job_kind_options():
-    """``[(key, label, tooltip), ...]`` for the job-kind picker, sourced
+    """``[(key, label, tooltip, needs_container), ...]`` for the job-kind list, sourced
     from core.hpc_jobkind -- same "list it anyway, disabled, with the
     reason" convention as system_build_controller.py's own
     _build_target_options(). Generic over however many kinds are
@@ -74,25 +75,16 @@ def _job_kind_options():
         available, reason = kind.available()
         label = kind.label if available else f"{kind.label} — unavailable"
         tooltip = kind.description if available else f"unavailable: {reason}"
-        options.append((key, label, tooltip))
+        options.append((key, label, tooltip, bool(kind.image_ref)))
     return options
 
 
-def _container_options():
-    """``[(key, label, description, image_ref), ...]`` for the Containers
-    section (jobs_panel.py's own set_container_options()) -- every
-    registered job kind with a curated, fixed image_ref (namd, boltz2,
-    gromacs today; the generic "container" kind declares none, its own
-    image being arbitrary and user-typed instead -- see
-    container_jobkind.py). Generic over however many kinds are registered,
-    same as _job_kind_options() above: a new curated container needs only
-    its own image_ref registration, not a change here."""
-    options = []
-    for key in JK.all_keys():
-        kind = JK.get(key)
-        if kind.image_ref:
-            options.append((key, kind.label, kind.description, kind.image_ref))
-    return options
+def _container_refs():
+    """``{job-kind key: image ref}`` for every registered kind that runs in a curated, fixed container
+    image (namd with a user-built image, boltz2, gromacs; the generic "container" kind declares none, its
+    image being typed per project). These are the kinds whose row carries a Download button."""
+    return {key: JK.get(key).image_ref for key in JK.all_keys() if JK.get(key).image_ref}
+
 
 # Cache for "Load Structure" pulling a remote simulation's input/ PDB+PSF
 # back locally -- gitignored, regenerated on demand (mirrors
@@ -110,12 +102,16 @@ class HpcController:
         self.ctx = ctx
         self.win = win
         self.jobs_panel = jobs_panel
-        # key -> {"proc", "dest", "timer"} for a locally-tracked container
-        # pull -- one entry per container (not the single slot a real local
-        # job uses), since the Containers section can reasonably have more
-        # than one pull going at once. Owned directly here, not ctx --
-        # nothing else needs to reach into it.
+        # key -> {"proc", "dest"} for a locally-running container download (one per container, since
+        # several can go at once). Owned here, not ctx: nothing else needs it.
         self._container_pulls: dict = {}
+        # key -> image_pull.ContainerState from the last scan of the current resource's container
+        # folder (empty until a scan has run for it).
+        self._container_states: dict = {}
+        # Re-scans the folder while a download is running, so a finished one unlocks its row by itself.
+        self._container_poll = QTimer(self.win)
+        self._container_poll.setInterval(5000)
+        self._container_poll.timeout.connect(self._refresh_container_states)
 
         self.jobs_panel.useLastStructureRequested.connect(self._on_sim_use_last_structure)
         self.jobs_panel.useSelectedStructureRequested.connect(self._on_sim_use_selected_structure)
@@ -130,6 +126,8 @@ class HpcController:
         self.jobs_panel.stageRemoveRequested.connect(self._on_sim_stage_remove)
         self.jobs_panel.stageMoveRequested.connect(self._on_sim_stage_move)
         self.jobs_panel.targetChanged.connect(self._on_refresh_sim_list)
+        # Connecting (or switching resource / work dir) also means "which containers are already there?"
+        self.jobs_panel.targetChanged.connect(self._refresh_container_states)
         self.jobs_panel.runSimulationRequested.connect(self._on_run_simulation)
         self.jobs_panel.loadStructureRequested.connect(self._on_load_sim_structure)
         self.jobs_panel.refreshSimStatusRequested.connect(self._on_refresh_sim_status)
@@ -137,8 +135,8 @@ class HpcController:
         self.jobs_panel.deleteSimRequested.connect(self._on_delete_sim)
         self.jobs_panel.simSelectionChanged.connect(self._refresh_stage_log)
         self.jobs_panel.jobKindChanged.connect(self._on_job_kind_changed)
-        self.jobs_panel.pullContainerRequested.connect(self._on_pull_container)
-        self.jobs_panel.refreshContainerStatusRequested.connect(self._on_refresh_container_status)
+        self.jobs_panel.downloadContainerRequested.connect(self._on_download_container)
+        self.jobs_panel.refreshContainersRequested.connect(self._refresh_container_states)
         self.jobs_panel.boltz2UseCurrentStructureRequested.connect(self._on_boltz2_use_current_structure)
         self.jobs_panel.gromacsPrepareRequested.connect(self._on_gromacs_prepare)
         self.jobs_panel.exportNamdFolderRequested.connect(self._on_export_namd_folder)
@@ -146,11 +144,7 @@ class HpcController:
         self._refresh_gromacs_bundles()
         self.jobs_panel.set_ssh_available(HPC.have_ssh_backend())
         self.jobs_panel.set_job_kind_options(_job_kind_options(), "namd")
-        # Which kinds are registered never changes at runtime, unlike the
-        # job-kind picker's own visible/labeled state -- set once, not
-        # re-derived on every job-kind change.
-        self.jobs_panel.set_container_options(_container_options())
-        # set_job_kind_options() sets the combo's initial index with its own
+        # set_job_kind_options() sets the list's initial selection with its own
         # signals blocked (so this doesn't recurse into jobKindChanged at
         # construction time), which means nothing else establishes the
         # startup-correct visible/labeled state -- do that explicitly here,
@@ -159,6 +153,7 @@ class HpcController:
         # startup-signal-blocking gap.
         self._on_job_kind_changed("namd")
         self._restore_sim_settings()
+        self._refresh_container_states()
 
     def _on_job_kind_changed(self, kind: str) -> None:
         """Toggle which configuration section(s) below actually apply for
@@ -454,6 +449,12 @@ class HpcController:
         -- this builds it (via a temp dir for a remote target, since
         push_directory() needs a local source; directly in place for a
         local target, since that *is* the run directory) and runs it."""
+        if not self._container_ready(job_kind):
+            QMessageBox.warning(self.win, "Jobs",
+                f"The {JK.get(job_kind).label} container is not on "
+                f"{target.name if target is not None else 'the resource'} yet. "
+                "Download it from the job-kind list first.")
+            return
         if target is None:
             QMessageBox.warning(self.win, "Jobs", "Create or select a resource target first.")
             return
@@ -840,13 +841,82 @@ class HpcController:
         self._run_staged_job(self.jobs_panel.sim_name_text(), project, kind,
                               self.jobs_panel.current_cluster_target())
 
-    # ================================================= container pulling
-    # Lives on this controller, not a separate one -- pulling is resource-
-    # specific and the Containers section (jobs_panel.py) sits right under
-    # Jobs' own "Resource" login, reusing its one persistent connection
-    # (self.jobs_panel.resource_client()) exactly like every other action
-    # here rather than opening a second one of its own.
-    def _on_pull_container(self, key: str) -> None:
+    # ===================================================== container downloads
+    # Lives on this controller, not a separate one -- a download is resource-specific, and reuses the
+    # Resource section's one persistent connection (self.jobs_panel.resource_client()) like every other
+    # action here rather than opening a second one.
+    # ======================================================== containers
+    # Each resource keeps its downloaded images in <work_dir>/.prothub_containers/ (image_pull.py). The
+    # job-kind list shows which are there; the scan below runs whenever the resource changes or connects.
+
+    def _refresh_container_states(self) -> None:
+        """List the current resource's container folder and show, per kind that runs in a container, whether
+        its image is there. Unknown (no resource, not connected) leaves the kinds selectable but the Download
+        buttons disabled, so work that needs no container (preparing GROMACS input) is not blocked."""
+        refs = _container_refs()
+        if not refs:
+            return
+        target = self.jobs_panel.current_cluster_target()
+        if target is None:
+            self._set_containers_unknown("Select a resource first.")
+            return
+        if not target.work_dir:
+            self._set_containers_unknown("Set a work directory on the resource first: its container folder lives there.")
+            return
+
+        if target.is_local:
+            active = {k for k, e in self._container_pulls.items() if e["proc"].poll() is None}
+            scan = run_blocking(self.win, IP.scan_local, target, refs, active,
+                                label="Checking the container folder…")
+        else:
+            client = self.jobs_panel.resource_client()
+            if client is None:
+                self._set_containers_unknown("Connect to the resource first.")
+                return
+            scan = run_blocking(self.win, IP.scan_remote, client, target, refs,
+                                label="Checking the container folder…")
+        if scan.error:
+            self.jobs_panel.append_log(f"Could not read the container folder: {scan.error}")
+
+        previous = self._container_states
+        self._container_states = dict(scan.states)
+        self.jobs_panel.set_container_states(
+            {k: (v.state, v.detail) for k, v in scan.states.items()}, can_download=True,
+            folder=container_dir(target))
+        for key, st in scan.states.items():
+            was = previous.get(key)
+            if st.state == IP.READY and was is not None and was.state == IP.PULLING:
+                label = JK.get(key).label
+                self.jobs_panel.append_log(f"{label} container downloaded to {target.name}.")
+                self.win.statusBar().showMessage(f"{label} container is ready on {target.name}.")
+            elif st.state == IP.FAILED and was is not None and was.state == IP.PULLING:
+                self.jobs_panel.append_log(f"{JK.get(key).label} container download failed: {st.detail}")
+        self._update_container_poll()
+
+    def _set_containers_unknown(self, reason: str) -> None:
+        self._container_states = {}
+        self.jobs_panel.set_container_states(None, can_download=False, unknown_reason=reason)
+        self._container_poll.stop()
+
+    def _update_container_poll(self) -> None:
+        """Poll while any download is in flight; stop once none is."""
+        if any(st.state == IP.PULLING for st in self._container_states.values()):
+            if not self._container_poll.isActive():
+                self._container_poll.start()
+        else:
+            self._container_poll.stop()
+
+    def _container_ready(self, key: str) -> bool:
+        """True if `key` needs no container, or its image is on the current resource (per the last scan)."""
+        if key not in _container_refs():
+            return True
+        st = self._container_states.get(key)
+        return st is not None and st.state == IP.READY
+
+    def _on_download_container(self, key: str) -> None:
+        """A row's Download button: download that kind's image to the resource's container folder. On a
+        cluster it is a small Slurm job (so it runs under the same partition/account a real job would); on
+        the local machine a subprocess. Progress is picked up by the poll timer."""
         kind = JK.get(key)
         if kind is None or not kind.image_ref:
             return
@@ -854,99 +924,36 @@ class HpcController:
         target = self.jobs_panel.current_cluster_target()
         if target is None:
             QMessageBox.warning(self.win, "Jobs", "Create or select a resource target first.")
+            return
+        if not target.work_dir:
+            QMessageBox.warning(self.win, "Jobs",
+                "Set a work directory on the resource first: its container folder lives there.")
             return
 
         if target.is_local:
             existing = self._container_pulls.get(key)
             if existing is not None and existing["proc"].poll() is None:
-                QMessageBox.warning(self.win, "Jobs", f"A pull for {kind.label} is already in progress.")
+                QMessageBox.information(self.win, "Jobs", f"The {kind.label} container is already downloading.")
                 return
-            res = run_blocking(self.win, IP.local_submit, target, image_ref,
-                    label="Starting the image pull…")
+            res = run_blocking(self.win, IP.local_submit, target, image_ref, label="Starting the download…")
             if not res.ok:
-                QMessageBox.critical(self.win, "Pull failed", res.error)
+                QMessageBox.critical(self.win, "Download failed", res.error)
                 return
-            timer = QTimer(self.win)
-            self._container_pulls[key] = {"proc": res.process, "dest": res.dest, "timer": timer}
-            timer.timeout.connect(lambda k=key: self._on_container_pull_tick(k))
-            timer.start(2000)
-            self.jobs_panel.append_log(f"Image pull started (pid {res.process.pid}) for {kind.label}")
-            self.jobs_panel.set_container_status(key, "pulling…")
-            return
-
-        client = self.jobs_panel.resource_client()
-        if client is None:
-            QMessageBox.warning(self.win, "Jobs", "Connect to the resource first.")
-            return
-        res = run_blocking(self.win, IP.remote_submit, client, target, image_ref,
-                label="Starting the image pull…")
-        if not res.ok:
-            QMessageBox.critical(self.win, "Pull failed", res.error)
-            return
-        self.jobs_panel.append_log(f"Submitted image-pull job {res.job_id} for {kind.label}")
-        self.jobs_panel.set_container_status(key, f"pull submitted (job {res.job_id})")
-
-    def _on_container_pull_tick(self, key: str) -> None:
-        entry = self._container_pulls.get(key)
-        if entry is None:
-            return
-        proc = entry["proc"]
-        detail = IP.local_log_tail(entry["dest"])
-        if proc.poll() is None:
-            self.jobs_panel.set_container_status(key, f"pulling… {detail}" if detail else "pulling…")
-            return
-        entry["timer"].stop()
-        if proc.returncode == 0:
-            self.jobs_panel.set_container_status(key, "pulled")
-            self.jobs_panel.append_log(f"Image pull completed ({key}).")
+            self._container_pulls[key] = {"proc": res.process, "dest": res.dest}
+            self.jobs_panel.append_log(f"Downloading the {kind.label} container (pid {res.process.pid}) "
+                                      f"to {IP.local_container_dir(target)}")
         else:
-            self.jobs_panel.set_container_status(key, f"pull failed (exit {proc.returncode})")
-            self.jobs_panel.append_log(f"Image pull failed ({key}): {detail or f'exit code {proc.returncode}'}")
-
-    def _local_container_status_text(self, key: str, dest: Path) -> str:
-        """Mirrors _local_job_status_text's own "running only while tracked
-        this session" caveat -- a pull has no status.json equivalent (a
-        single opaque step doesn't need one, unlike a real job's own
-        multi-stage progress), so once this session's own tracked process
-        reference is gone (e.g. after an app restart), this can only report
-        the log's last line rather than a definitive completed/failed
-        verdict."""
-        entry = self._container_pulls.get(key)
-        if entry is not None and entry["dest"] == dest:
-            if entry["proc"].poll() is None:
-                return "pulling"
-            return "pulled" if entry["proc"].returncode == 0 else f"pull failed (exit {entry['proc'].returncode})"
-        tail = IP.local_log_tail(dest)
-        return f"unknown (last log line: {tail})" if tail else "not yet pulled"
-
-    def _on_refresh_container_status(self, key: str) -> None:
-        kind = JK.get(key)
-        if kind is None or not kind.image_ref:
-            return
-        image_ref = kind.image_ref
-        target = self.jobs_panel.current_cluster_target()
-        if target is None:
-            QMessageBox.warning(self.win, "Jobs", "Create or select a resource target first.")
-            return
-
-        if target.is_local:
-            dest = IP.local_dest_for(target, image_ref)
-            self.jobs_panel.set_container_status(key, self._local_container_status_text(key, dest))
-            return
-
-        client = self.jobs_panel.resource_client()
-        if client is None:
-            QMessageBox.warning(self.win, "Jobs", "Connect to the resource first.")
-            return
-        status = run_blocking(self.win, IP.remote_status, client, target, image_ref,
-                              label="Checking the image status…")
-        if not status.ok:
-            self.jobs_panel.set_container_status(key, f"status check failed: {status.error}")
-            return
-        text = "not yet pulled" if status.state == "not started" else status.state
-        if status.detail:
-            text += f" — {status.detail}"
-        self.jobs_panel.set_container_status(key, text)
+            client = self.jobs_panel.resource_client()
+            if client is None:
+                QMessageBox.warning(self.win, "Jobs", "Connect to the resource first.")
+                return
+            res = run_blocking(self.win, IP.remote_submit, client, target, image_ref, label="Starting the download…")
+            if not res.ok:
+                QMessageBox.critical(self.win, "Download failed", res.error)
+                return
+            self.jobs_panel.append_log(f"Downloading the {kind.label} container to {target.name} "
+                                      f"(job {res.job_id}, folder {res.remote_dir.rsplit('/', 1)[0]})")
+        self._refresh_container_states()
 
     def _local_job_status_text(self, dest: Path) -> str:
         """"running" only while the panel is tracking a live process for
@@ -1052,8 +1059,8 @@ class HpcController:
                 if base.exists():
                     for child in sorted(base.iterdir()):
                         # Dot-prefixed = ProtHub's own bookkeeping, not a job --
-                        # image_pull.py's own cache lives at a dot-prefixed
-                        # sibling of real job folders (.prothub_image_cache) for
+                        # the container folder (.prothub_containers, see image_pull.py)
+                        # lives at a dot-prefixed sibling of real job folders for
                         # exactly this reason.
                         if child.is_dir() and not child.name.startswith("."):
                             rows.append((child.name, self._local_job_status_text(child)))

@@ -71,7 +71,7 @@ installed for you — see [what needs it](#what-works-without-vmd).
 | **Repair** | Detect steric clashes and relax them locally, fill missing-residue gaps (ProMod3), revert engineered mutations from the PDB's own `SEQADV`, find buried water sites, embed in a membrane. |
 | **Build a system** | Protonate at a given pH, resolve disulfides and metals, build a CHARMM PSF or an AMBER prmtop/inpcrd, parameterize ligands, solvate and neutralize. |
 | **Prepare input** | GROMACS `.top`/`.gro` plus one `.mdp` per stage; a NAMD simulation folder for your own NAMD; receptor and ligand PDBQT for Vina (via Meeko). |
-| **Run jobs** | Stage a GROMACS or Boltz-2 job (or any container image), push it to a SLURM cluster over SSH or run it locally, monitor it, pull results back. |
+| **Run jobs** | Download a job's container to a resource once (the Jobs tab shows which ones each resource already has), then stage a GROMACS or Boltz-2 job (or any container image), push it to a SLURM cluster over SSH or run it locally, monitor it, pull results back. |
 | **Analyze** | Normal-mode flexibility (ANM), conformer ensembles, 2D protein–ligand interaction diagrams, trajectory playback (DCD/XTC/TRR). |
 
 ### What works without VMD

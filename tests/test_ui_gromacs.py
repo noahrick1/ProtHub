@@ -60,16 +60,14 @@ def phase_gromacs_ui():
         jp = win.jobs_panel
 
         # --- scoping: the section shows for gromacs only, and the kind is selectable
-        idx = jp.job_kind_combo.findData("gromacs")
-        assert idx >= 0, "gromacs missing from the job-kind picker"
-        jp.job_kind_combo.setCurrentIndex(idx)
+        assert jp.select_job_kind("gromacs"), "gromacs missing from the job-kind list (or locked)"
         app.processEvents()
         assert jp.current_job_kind() == "gromacs"
         assert not jp.gromacs_section.isHidden()
-        jp.job_kind_combo.setCurrentIndex(jp.job_kind_combo.findData("boltz2"))
+        assert jp.select_job_kind("boltz2")
         app.processEvents()
         assert jp.gromacs_section.isHidden(), "GROMACS section leaked into another job kind"
-        jp.job_kind_combo.setCurrentIndex(idx)
+        assert jp.select_job_kind("gromacs")
         assert jp.gromacs_stage_kinds() == ["minimize", "nvt", "npt", "production"]
         assert "No prepared input" in jp.gromacs_bundle_label.text()
 

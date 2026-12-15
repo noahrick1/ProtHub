@@ -50,6 +50,16 @@ def phase_sim_setup():
     orig_targets_path = HC.TARGETS_PATH
     tmp_cfg = Path(tempfile.mkdtemp()) / "cluster_targets.json"
     HC.TARGETS_PATH = tmp_cfg
+
+    # Curated container kinds (NAMD with a user-built image, Boltz-2, GROMACS) are locked until their image
+    # is on the resource. Remote phases below run those kinds, so the remote folder scan is stubbed to a
+    # state the test can change (default: every image present); local phases use real image files.
+    from prothub.core import image_pull as IP_MOD, container_jobkind as CJ_MOD
+    from prothub.ui.controllers import hpc_controller as CTL_MOD
+    _scan_remote_states = {}
+    _orig_scan_remote = IP_MOD.scan_remote
+    IP_MOD.scan_remote = lambda client, target, refs: IP_MOD.ScanResult(states={
+        k: _scan_remote_states.get(k) or IP_MOD.ContainerState(IP_MOD.READY) for k in refs})
     try:
         win = MainWindow()
 
@@ -548,6 +558,13 @@ def phase_sim_setup():
 
         win.jobs_panel.select_cluster_target("local-target")
         app.processEvents()
+        # emulate "the curated containers were already downloaded" for the local target
+        _cdir = local_work_dir / ".prothub_containers"
+        _cdir.mkdir(parents=True, exist_ok=True)
+        for _ref in CTL_MOD._container_refs().values():
+            (_cdir / CJ_MOD.sif_name(_ref)).write_text("sif")
+        win.hpc_ctl._refresh_container_states()
+        app.processEvents()
         orig_stage = HE_MOD.stage_project
         HE_MOD.stage_project = _fake_stage_project
         try:
@@ -581,25 +598,22 @@ def phase_sim_setup():
         # so selecting it shows no configuration section at all, same as
         # any job kind the UI has no scoped section for; this is a known,
         # deliberate intermediate state, not a crash to guard against.
-        keys = [win.jobs_panel.job_kind_combo.itemData(i)
-                for i in range(win.jobs_panel.job_kind_combo.count())]
+        kl = win.jobs_panel.job_kind_list
+        keys = list(kl._rows)
         assert keys == ["namd", "boltz2", "gromacs", "container"], keys
         assert win.jobs_panel.current_job_kind() == "namd"
         assert not win.jobs_panel.input_files_section.isHidden()
         assert win.jobs_panel.container_section.isHidden()
         assert win.jobs_panel.run_sim_btn.text() == "Run simulation"
 
-        # -- Containers section: one card per curated container (namd,
-        # boltz2, gromacs -- the generic "container" kind declares no
-        # image_ref, so it gets no card, see container_jobkind.py), sitting
-        # right under Resource/Connect regardless of which job kind is
-        # picked below -- pulling is resource-specific, not job-kind-
-        # specific, so switching the job-kind combo must never change this
-        # section at all.
-        assert set(win.jobs_panel._container_cards) == {"namd", "boltz2", "gromacs"}
+        # -- Job-kind list: kinds that run in a curated container (NAMD with a user-built image, Boltz-2,
+        # GROMACS) have a download state; the generic "container" kind declares no image, so it never does.
+        assert set(CTL_MOD._container_refs()) == {"namd", "boltz2", "gromacs"}
+        for k in ("namd", "boltz2", "gromacs"):
+            assert kl.row_info(k)["selectable"] and not kl.row_info(k)["grey"], (k, kl.row_info(k))
+        assert not kl.row_info("container")["button_visible"] and kl.row_info("container")["selectable"]
 
-        idx = win.jobs_panel.job_kind_combo.findData("container")
-        win.jobs_panel.job_kind_combo.setCurrentIndex(idx)
+        assert win.jobs_panel.select_job_kind("container")
         app.processEvents()
         assert win.jobs_panel.current_job_kind() == "container"
         assert win.jobs_panel.input_files_section.isHidden()
@@ -607,38 +621,85 @@ def phase_sim_setup():
         assert win.jobs_panel.stages_section.isHidden()
         assert not win.jobs_panel.container_section.isHidden()
         assert win.jobs_panel.run_sim_btn.text() == "Run container job"
-        assert set(win.jobs_panel._container_cards) == {"namd", "boltz2", "gromacs"}, (
-            "the Containers section must be unaffected by the job-kind picker")
         print("JOB-KIND PICKER (NAMD/CONTAINER SECTION SWITCHING) UI OK")
 
-        # Real dispatch: pulling "namd" against the already-selected local
-        # target actually runs core.image_pull.local_submit via
-        # HpcController._on_pull_container -- a real network pull of a real,
-        # non-trivial curated image (namd_jobkind.py's image_ref), so this
-        # only runs opt-in (PROTHUB_TEST_CONTAINER_PULL=1) with apptainer/
-        # singularity on PATH, same convention as test_hpc.py's own
-        # test_local_image_pull/test_real_ssh_smoke -- a registry pull is a
-        # network dependency, not a purely local tool, and must not run just
-        # because the local tool happens to be installed. When it does run,
-        # this only proves the dispatch reaches a real subprocess and the
-        # resulting status reaches the right card.
+        # -- A resource that lacks an image: that kind is grey and cannot be selected, with a Download button.
+        _boltz_sif = _cdir / CJ_MOD.sif_name(CTL_MOD._container_refs()["boltz2"])
+        _boltz_sif.unlink()
+        win.hpc_ctl._refresh_container_states()
+        app.processEvents()
+        b = kl.row_info("boltz2")
+        assert not b["selectable"] and b["grey"] and b["button_visible"] and b["button_enabled"], b
+        assert not win.jobs_panel.select_job_kind("boltz2")
+        assert win.jobs_panel.current_job_kind() == "container", "an unselectable kind must not become selected"
+
+        # -- The Download button submits the pull for that kind (faked process, no registry access); the row
+        # shows it as downloading while the process runs, and unlocks once the image file exists.
+        class _FakeProc:
+            pid, returncode = 4242, None
+            def poll(self): return self.returncode
+        fake_proc, submitted = _FakeProc(), []
+        orig_local_submit = IP_MOD.local_submit
+
+        def _fake_local_submit(target, image_ref):
+            submitted.append(image_ref)
+            return IP_MOD.LocalPullResult(True, process=fake_proc, dest=IP_MOD.local_dest_for(target, image_ref))
+        IP_MOD.local_submit = _fake_local_submit
+        try:
+            kl._rows["boltz2"].button.click()
+            app.processEvents()
+            assert submitted == [CTL_MOD._container_refs()["boltz2"]], submitted
+            b = kl.row_info("boltz2")
+            assert not b["selectable"] and b["grey"] and b["status"] == "downloading…", b
+            assert win.hpc_ctl._container_poll.isActive(), "a running download must be polled"
+            # the download finishes: process exits, image file appears -> the kind is free and polling stops
+            _boltz_sif.write_text("sif"); fake_proc.returncode = 0
+            win.hpc_ctl._refresh_container_states()
+            app.processEvents()
+            b = kl.row_info("boltz2")
+            assert b["selectable"] and not b["grey"] and not b["button_visible"], b
+            assert not win.hpc_ctl._container_poll.isActive()
+            assert win.jobs_panel.select_job_kind("boltz2")
+            win.jobs_panel.select_job_kind("container")
+        finally:
+            IP_MOD.local_submit = orig_local_submit
+        print("CONTAINER DOWNLOAD (LOCKED ROW -> DOWNLOADING -> FREE) UI OK")
+
+        # -- Running a kind whose image is not on the resource is refused, even if something selected it.
+        _boltz_sif.unlink()
+        win.hpc_ctl._refresh_container_states()
+        _warned = []
+        orig_warn_cb = QMessageBox.warning
+        QMessageBox.warning = staticmethod(lambda *a, **k: _warned.append(a[2]))
+        try:
+            win.hpc_ctl._run_staged_job("x", object(), "boltz2", win.jobs_panel.current_cluster_target())
+        finally:
+            QMessageBox.warning = orig_warn_cb
+        assert _warned and "not on" in _warned[0] and "Download" in _warned[0], _warned
+        _boltz_sif.write_text("sif")
+        win.hpc_ctl._refresh_container_states()
+        print("RUN GUARD (IMAGE NOT ON THE RESOURCE) UI OK")
+
+        # Real dispatch (opt-in, a registry pull is a network dependency): downloading "namd" to the local
+        # target runs core.image_pull.local_submit for real. Needs PROTHUB_TEST_CONTAINER_PULL=1 and
+        # apptainer/singularity on PATH, same convention as test_hpc.py's real-pull smoke test.
         if os.environ.get("PROTHUB_TEST_CONTAINER_PULL") and (
                 shutil.which("apptainer") or shutil.which("singularity")):
-            win._on_pull_container("namd")
-            entry = win._container_pulls.get("namd")
-            assert entry is not None, "local pull must be tracked under its own job-kind key"
+            (_cdir / CJ_MOD.sif_name(CTL_MOD._container_refs()["namd"])).unlink()
+            win.hpc_ctl._on_download_container("namd")
+            entry = win.hpc_ctl._container_pulls.get("namd")
+            assert entry is not None, "a local download must be tracked under its own job-kind key"
             try:
                 entry["proc"].wait(timeout=10)
             except subprocess.TimeoutExpired:
                 entry["proc"].kill()
-                print("CONTAINERS SECTION: pull did not finish within 10s -- killed, not a hang")
-            win._on_container_pull_tick("namd")
-            status_text = win.jobs_panel._container_cards["namd"]["status_label"].text()
-            assert status_text == "pulled" or status_text.startswith("pull failed"), status_text
-            print("CONTAINERS SECTION (REAL LOCAL PULL DISPATCH) UI OK")
+                print("CONTAINER DOWNLOAD: not finished within 10s -- killed, not a hang")
+            win.hpc_ctl._refresh_container_states()
+            assert win.hpc_ctl._container_states["namd"].state in ("ready", "failed"), win.hpc_ctl._container_states
+            print("CONTAINER DOWNLOAD (REAL LOCAL PULL DISPATCH) UI OK")
         else:
             print("SKIP: set PROTHUB_TEST_CONTAINER_PULL=1 (with apptainer/singularity "
-                  "on PATH) to also smoke-test a real container pull dispatch")
+                  "on PATH) to also smoke-test a real container download")
 
         # -- "Run container job", local target: stage_project is faked the
         # same way the NAMD local-run test above fakes it (a UI-wiring
@@ -681,8 +742,7 @@ def phase_sim_setup():
         # remaining phase below assumes both (the job name field is shared
         # across job kinds by design, so switching kind alone doesn't reset
         # it).
-        idx = win.jobs_panel.job_kind_combo.findData("namd")
-        win.jobs_panel.job_kind_combo.setCurrentIndex(idx)
+        assert win.jobs_panel.select_job_kind("namd")
         win.jobs_panel.set_sim_name("test_equi")
         app.processEvents()
         assert win.jobs_panel.current_job_kind() == "namd"
@@ -691,16 +751,13 @@ def phase_sim_setup():
         # config-only check, not a run -- boltz2_jobkind.py's own real
         # validation/YAML-generation/staging is covered directly in
         # test_hpc.py).
-        idx_b2 = win.jobs_panel.job_kind_combo.findData("boltz2")
-        win.jobs_panel.job_kind_combo.setCurrentIndex(idx_b2)
+        assert win.jobs_panel.select_job_kind("boltz2")
         app.processEvents()
         assert win.jobs_panel.current_job_kind() == "boltz2"
         assert win.jobs_panel.input_files_section.isHidden()
         assert win.jobs_panel.container_section.isHidden()
         assert not win.jobs_panel.boltz2_section.isHidden()
         assert win.jobs_panel.run_sim_btn.text() == "Run prediction"
-        # Containers section is still unaffected by the job-kind picker.
-        assert set(win.jobs_panel._container_cards) == {"namd", "boltz2", "gromacs"}
         win.jobs_panel.boltz2_sequence.setPlainText("mktayiakqrq")
         assert win.jobs_panel.boltz2_sequence_text() == "mktayiakqrq"
         assert win.jobs_panel.boltz2_template_path() is None
@@ -734,8 +791,7 @@ def phase_sim_setup():
         assert win.jobs_panel.boltz2_template_path() is None
         print("BOLTZ-2 SECTION (VISIBILITY + FIELD ROUND-TRIP + USE-CURRENT-STRUCTURE) UI OK")
 
-        idx = win.jobs_panel.job_kind_combo.findData("namd")
-        win.jobs_panel.job_kind_combo.setCurrentIndex(idx)
+        assert win.jobs_panel.select_job_kind("namd")
         app.processEvents()
         assert win.jobs_panel.current_job_kind() == "namd"
 
@@ -883,6 +939,9 @@ def phase_sim_setup():
             app.processEvents()
             win.jobs_panel._resource_client = object()
             win.jobs_panel._resource_client_target = "test-target"
+            # Connecting for real emits targetChanged, which scans the resource's container folder (stubbed
+            # here to "every image present"); injecting a client directly skips that, so do the scan.
+            win.hpc_ctl._refresh_container_states()
 
             win._on_run_simulation()
             assert push_calls and push_calls[0][1] == "/remote/work/test_equi", push_calls
@@ -1181,6 +1240,7 @@ def phase_sim_setup():
             HPC_MOD.close = orig_close3
         print("REMOTE DIRECTORY BROWSER UI OK")
     finally:
+        IP_MOD.scan_remote = _orig_scan_remote
         HC.TARGETS_PATH = orig_targets_path
 
 

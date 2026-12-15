@@ -5075,6 +5075,21 @@ Chronological, oldest first. Each `M<n>` entry records what changed and why; sou
     psfgen (`system_build_controller`: `backend=BK.PSFGEN`; BACKLOG, M37), so the **CHARMM build in the app needs
     VMD**; without VMD the AMBER build, GROMACS input from it, docking, repair and analysis still work. The README's
     old "quick-load buttons for the bundled examples" did not exist either (`load_example` is only called by tests).
+  - **Jobs tab: per-resource container downloads.** The job-kind dropdown and the Containers cards became one
+    list (`ui/job_kind_list.py`): a kind with a fixed `image_ref` has a Download button and is grey + unselectable until
+    its image is on the connected resource. Each resource keeps images in `<work_dir>/.prothub_containers/<name>.sif`
+    (`hpc_cluster.CONTAINER_DIR_NAME`); `image_pull.scan_remote/scan_local` list it (one directory listing, plus a status
+    read only for an image whose download job exists without a file) on every `targetChanged`, i.e. connect, disconnect,
+    target switch, work-dir change. A pull writes `<name>.sif.part` and `mv`s it on success, so a `.sif` is always
+    complete; a poll timer re-scans every 5 s while a download is running. **Jobs now run the file**
+    (`ContainerJobSpec.use_sif`: `"$PROTHUB_CONTAINER_DIR/<name>.sif"`, exported by every generated cluster script, `~`
+    handled by `hpc_cluster.shell_path`) instead of `docker://` at run time; the generic Container job keeps `docker://`.
+    Not connected = unknown: kinds stay selectable (so GROMACS input can be prepared offline) with Download disabled;
+    `_run_staged_job` refuses a kind whose image is not on the resource. The list remembers the kind the user last
+    chose and restores it when it becomes selectable again (found when a test fell through to "Container job").
+    Tests: `test_job_kind_list.py`, `test_ui_containers.py` (real Connect + scan against a fake SSH resource),
+    image-pull cases in `test_hpc.py`. Not yet verified against a real cluster: the `apptainer pull ... .sif.part`
+    rename on a real Slurm node, and running jobs from the `.sif`.
   - New coverage: `tests/test_ui_namd_export.py`, `tests/test_repo_hygiene.py`
     (no licensed file tracked), and `test_hpc.py`'s
     `test_namd_export_and_fep_script_gating`.

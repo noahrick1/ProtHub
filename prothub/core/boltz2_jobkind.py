@@ -110,6 +110,7 @@ def _plan_stage(project: Boltz2Project, target) -> JK.StagePlan:
     spec = CJ.ContainerJobSpec(
         image_ref=BOLTZ2_IMAGE_REF,
         command=f'/opt/boltz/entrypoint.sh "{_INPUT_RELPATH}"',
+        use_sif=True,
     )
     return JK.StagePlan(
         copy_files=copy_files,
