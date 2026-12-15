@@ -22,6 +22,8 @@
 # node's hardware at run time, which would be a real source of ambiguity a
 # node can have a GPU present without the job actually being allocated it.
 FROM nvidia/cuda:12.4.1-runtime-ubuntu22.04
+# Links the published package to this repository on GitHub.
+LABEL org.opencontainers.image.source="https://github.com/noahrick1/ProtHub"
 
 # Noninteractive: apt-get can otherwise block waiting on a debconf prompt
 # (tzdata, locales, ...) with no TTY attached during a `docker build` -- a

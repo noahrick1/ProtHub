@@ -91,6 +91,8 @@ RUN cmake -S /src -B /build \
 # runtime image: CUDA runtime libraries plus both installs
 # ---------------------------------------------------------------------------
 FROM nvidia/cuda:12.4.1-runtime-ubuntu22.04
+# Links the published package to this repository on GitHub.
+LABEL org.opencontainers.image.source="https://github.com/noahrick1/ProtHub"
 
 # Noninteractive: apt-get can otherwise block waiting on a debconf prompt
 # with no TTY attached during a `docker build`.
