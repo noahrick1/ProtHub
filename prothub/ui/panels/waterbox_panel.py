@@ -1,16 +1,16 @@
-"""Waterbox panel: solvate and/or neutralize the currently selected structure.
+"""Waterbox panel: solvate the currently selected structure.
 
 Hosted as a guest section inside the Modeling tab (modeling_panel.py's
-add_waterbox_section). Both actions work directly on the selected structure's
-live Universe (gmx solvate for the water box; prothub.core.residue_charge +
-prothub.core.ion_placement for neutralization) -- no PSF/prmtop is needed,
-which is exactly why this lives among Modeling's other pre-topology,
-force-field-agnostic steps rather than System building (where it used to
-live, back when Generate PSF had to run first)."""
+add_waterbox_section). Solvation (gmx solvate) works directly on the selected
+structure's live Universe -- no PSF/prmtop is needed, which is why this lives
+among Modeling's other pre-topology steps. Neutralizing is on the System
+building tab instead: it needs the exact net charge, which only a built
+topology knows."""
 from __future__ import annotations
 
 from PySide6.QtCore import Signal
 from PySide6.QtWidgets import (
+    QCheckBox,
     QHBoxLayout,
     QLabel,
     QPushButton,
@@ -25,21 +25,13 @@ from prothub.ui.no_scroll_widgets import NoScrollDoubleSpinBox
 
 class WaterboxPanel(QWidget):
     solvateRequested = Signal(float)             # padding Å, on the selected structure
-    neutralizeRequested = Signal()               # on the selected structure -- independent of
-                                                  # solvateRequested, so an already-solvated
-                                                  # structure (this panel's own Solvate output,
-                                                  # or picked some other way) can be neutralized
-                                                  # on its own
 
     def __init__(self, parent=None):
         super().__init__(parent)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
 
-        # -- solvate and/or neutralize the currently selected structure --
-        # Solvate and Neutralize are independent actions: Neutralize works
-        # equally well on any already-solvated structure, whether or not
-        # Solvate here produced it.
+        # -- solvate the currently selected structure --
         hdr = QWidget()
         hlay = QHBoxLayout(hdr)
         hlay.setContentsMargins(0, 0, 0, 0)
@@ -48,10 +40,10 @@ class WaterboxPanel(QWidget):
         lbl.setStyleSheet("font-weight: 600;")
         hlay.addWidget(lbl)
         hlay.addWidget(HelpButton(
-            "Adds a water box (gmx solvate) and/or neutralizing ions "
-            "(placed geometrically from the confirmed protonation/metal "
-            "state, no PSF needed) to the selected structure. Each action "
-            "adds a single new structure; undoable via Undo."))
+            "Adds a water box (gmx solvate) to the selected structure as a "
+            "new structure; undoable via Undo. Neutralizing ions are added "
+            "on the System building tab once a topology exists, because "
+            "only a built PSF knows the exact net charge."))
         hlay.addStretch(1)
         lay.addWidget(hdr)
 
@@ -64,22 +56,39 @@ class WaterboxPanel(QWidget):
         srow.addStretch(1)
         lay.addLayout(srow)
 
+        mrow = QHBoxLayout()
+        mrow.addWidget(QLabel("Membrane water layer:"))
+        self.membrane_layer = NoScrollDoubleSpinBox()
+        self.membrane_layer.setRange(5.0, 60.0); self.membrane_layer.setSingleStep(1.0)
+        self.membrane_layer.setValue(T.value("solvate.membrane_layer"))
+        self.membrane_layer.setSuffix(" Å")
+        self.membrane_layer.setToolTip(
+            "Water above and below a membrane system, from the outermost "
+            "protein/lipid atom. Used instead of the padding above when the "
+            "structure contains a lipid bilayer.")
+        mrow.addWidget(self.membrane_layer)
+        mrow.addStretch(1)
+        lay.addLayout(mrow)
+
+        self.membrane_aware = QCheckBox("Detect membrane automatically")
+        self.membrane_aware.setChecked(True)
+        self.membrane_aware.setToolTip(
+            "When the structure holds a lipid bilayer, solvate it as a membrane "
+            "system: the box's x/y is the membrane's own periodic repeat (no "
+            "lateral water band), water goes above and below only, and any "
+            "water that lands in the hydrophobic core is removed (water lining "
+            "a protein cavity is kept). The result is rotated so the membrane "
+            "normal is Z. Untick to pad the whole structure on every side.")
+        lay.addWidget(self.membrane_aware)
+
         solvate_btn = QPushButton("Solvate")
         solvate_btn.setToolTip(
             "Adds a water box padded this far beyond the structure in every "
-            "direction (gmx solvate). Does not add ions — run Neutralize "
-            "below afterward if you need a net-neutral system.")
+            "direction (gmx solvate); a lipid bilayer is solvated above and "
+            "below only (see the membrane options). Does not add ions — "
+            "Neutralize on the System building tab does, after Generate PSF.")
         solvate_btn.clicked.connect(lambda: self.solvateRequested.emit(self.padding.value()))
         lay.addWidget(solvate_btn)
-
-        neutralize_btn = QPushButton("Neutralize")
-        neutralize_btn.setToolTip(
-            "Adds Na+/Cl- (SOD/CLA) ions to bring the net charge to zero, "
-            "estimated from any confirmed protonation/metal-coordination "
-            "state (Scan protonation / Scan metals above) -- not from a "
-            "built PSF. Works on any already-solvated structure.")
-        neutralize_btn.clicked.connect(lambda: self.neutralizeRequested.emit())
-        lay.addWidget(neutralize_btn)
 
         self.status = QLabel("")
         self.status.setWordWrap(True)

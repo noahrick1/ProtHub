@@ -41,9 +41,17 @@ def main():
     print("UNKNOWN RESOURCE: selectable, download disabled OK")
 
     # --- connected: gromacs present, boltz2 absent
-    w.set_container_states({"gromacs": ("ready", ""), "boltz2": ("missing", "")}, can_download=True)
+    w.set_container_states({"gromacs": ("ready", "1.5 GB"), "boltz2": ("missing", "")}, can_download=True,
+                           folder="/data/work/containers")
     g, b = w.row_info("gromacs"), w.row_info("boltz2")
-    assert g["selectable"] and not g["grey"] and not g["button_visible"], g
+    assert g["selectable"] and not g["grey"], g
+    # a downloaded image shows its size and a Delete button
+    assert g["status"] == "1.5 GB" and g["button_visible"] and g["button_text"] == "Delete" and g["button_enabled"], g
+    assert w.folder_label.text() == "Container folder: /data/work/containers" and not w.folder_label.isHidden()
+    deleted, downloaded_before = [], len(downloads)
+    w.deleteRequested.connect(deleted.append)
+    w._rows["gromacs"].button.click()
+    assert deleted == ["gromacs"] and len(downloads) == downloaded_before, (deleted, downloads)
     assert not b["selectable"] and b["grey"] and b["button_visible"] and b["button_enabled"], b
     assert b["button_text"] == "Download"
     assert w.select("boltz2") is False and w.current_key() == "namd"

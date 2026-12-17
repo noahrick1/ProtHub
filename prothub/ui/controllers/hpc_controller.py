@@ -45,7 +45,7 @@ from prothub.core import namd_jobkind as NJ
 from prothub.core import sim_prepare as SP
 from prothub.core import hpc as HPC
 from prothub.core import hpc_engine as HE
-from prothub.core.hpc_cluster import container_dir
+from prothub.core.hpc_cluster import container_dir, run_leaf, run_relpath
 from prothub.core import hpc_jobkind as JK
 from prothub.core import hpc_local as HL
 from prothub.core import hpc_workflow as HW
@@ -59,7 +59,7 @@ from prothub.builds.gromacsprep import mdp as GMDP
 from prothub.core.assembly import Assembly, Component
 from prothub.core.hpc_project import StageSpec, validate_project
 from prothub.viewer.representations import RepEntry
-from prothub.ui.background import run_blocking
+from prothub.ui.background import run_blocking, run_quietly
 
 
 def _job_kind_options():
@@ -77,6 +77,14 @@ def _job_kind_options():
         tooltip = kind.description if available else f"unavailable: {reason}"
         options.append((key, label, tooltip, bool(kind.image_ref)))
     return options
+
+
+# How often a running download is re-checked. The check is silent, so this only decides how soon a
+# finished download unlocks its row.
+_CONTAINER_POLL_MS = 10_000
+
+# Run statuses (as the Runs list shows them, lower-cased) meaning the job still needs its container image.
+_ACTIVE_RUN_STATES = {"running", "pending", "configuring", "completing", "suspended", "requeued", "resizing"}
 
 
 def _container_refs():
@@ -108,10 +116,16 @@ class HpcController:
         # key -> image_pull.ContainerState from the last scan of the current resource's container
         # folder (empty until a scan has run for it).
         self._container_states: dict = {}
+        # [(run, status text)] from the last Runs-list refresh: what the image-delete guard consults to
+        # refuse while a job that runs from that image is still active.
+        self._run_rows: list = []
         # Re-scans the folder while a download is running, so a finished one unlocks its row by itself.
+        # The poll runs quietly (no wait cursor, no dialog, input stays live); only one is in flight.
         self._container_poll = QTimer(self.win)
-        self._container_poll.setInterval(5000)
-        self._container_poll.timeout.connect(self._refresh_container_states)
+        self._container_poll.setInterval(_CONTAINER_POLL_MS)
+        self._container_poll.timeout.connect(self._poll_container_states)
+        self._poll_in_flight = False
+        self._last_scan_error = ""
 
         self.jobs_panel.useLastStructureRequested.connect(self._on_sim_use_last_structure)
         self.jobs_panel.useSelectedStructureRequested.connect(self._on_sim_use_selected_structure)
@@ -136,6 +150,7 @@ class HpcController:
         self.jobs_panel.simSelectionChanged.connect(self._refresh_stage_log)
         self.jobs_panel.jobKindChanged.connect(self._on_job_kind_changed)
         self.jobs_panel.downloadContainerRequested.connect(self._on_download_container)
+        self.jobs_panel.deleteContainerRequested.connect(self._on_delete_container)
         self.jobs_panel.refreshContainersRequested.connect(self._refresh_container_states)
         self.jobs_panel.boltz2UseCurrentStructureRequested.connect(self._on_boltz2_use_current_structure)
         self.jobs_panel.gromacsPrepareRequested.connect(self._on_gromacs_prepare)
@@ -444,7 +459,7 @@ class HpcController:
         and validated its own project object -- HE.stage_project() is
         already fully generic over `job_kind` (see hpc_jobkind.StagePlan),
         so nothing below needs to know which kind this actually is. Every
-        simulation/job lives at <target.work_dir>/<name>, so there's no
+        simulation/job lives at <target.work_dir>/<job kind>/<name>, so there's no
         separate "choose/generate a staging folder" step left for the user
         -- this builds it (via a temp dir for a remote target, since
         push_directory() needs a local source; directly in place for a
@@ -463,8 +478,16 @@ class HpcController:
                 "Set a work directory on the resource target first (Edit… the target).")
             return
 
+        # A run lives in its job kind's folder: <work_dir>/<job kind>/<name>. The kind folder is
+        # created the first time a job of that kind is launched on the resource.
+        run = run_relpath(job_kind, name)
+
         if target.is_local:
-            dest = Path(target.work_dir) / name
+            kind_dir = Path(target.work_dir) / job_kind
+            if not kind_dir.is_dir():
+                kind_dir.mkdir(parents=True, exist_ok=True)
+                self.jobs_panel.append_log(f"Created the {job_kind} folder {kind_dir}")
+            dest = Path(target.work_dir) / run
             if dest.exists() and any(dest.iterdir()):
                 if QMessageBox.question(self.win, "Jobs",
                         f"{dest} is not empty. Overwrite its contents?") != QMessageBox.Yes:
@@ -510,7 +533,16 @@ class HpcController:
         if client is None:
             QMessageBox.warning(self.win, "Jobs", "Connect to the resource first.")
             return
-        remote_dir = posixpath.join(target.work_dir, name)
+        kind_dir = posixpath.join(target.work_dir, job_kind)
+        ensured = run_blocking(self.win, HPC.ensure_remote_dir, client, kind_dir,
+                               label="Checking the job-kind folder…")
+        if not ensured.ok:
+            QMessageBox.critical(self.win, "Run failed", f"Could not create {kind_dir}: {ensured.error}")
+            self.jobs_panel.append_log(f"Could not create {kind_dir}: {ensured.error}")
+            return
+        if ensured.created:
+            self.jobs_panel.append_log(f"Created the {job_kind} folder {target.host_alias}:{kind_dir}")
+        remote_dir = posixpath.join(target.work_dir, run)
         existing = run_blocking(self.win, HPC.list_remote_dir, client, remote_dir,
                                 label="Checking the remote folder…")
         if existing.ok and existing.entries:
@@ -846,7 +878,7 @@ class HpcController:
     # Resource section's one persistent connection (self.jobs_panel.resource_client()) like every other
     # action here rather than opening a second one.
     # ======================================================== containers
-    # Each resource keeps its downloaded images in <work_dir>/.prothub_containers/ (image_pull.py). The
+    # Each resource keeps its downloaded images in <work_dir>/containers/ (image_pull.py). The
     # job-kind list shows which are there; the scan below runs whenever the resource changes or connects.
 
     def _refresh_container_states(self) -> None:
@@ -865,7 +897,7 @@ class HpcController:
             return
 
         if target.is_local:
-            active = {k for k, e in self._container_pulls.items() if e["proc"].poll() is None}
+            active = self._active_local_pulls()
             scan = run_blocking(self.win, IP.scan_local, target, refs, active,
                                 label="Checking the container folder…")
         else:
@@ -875,13 +907,58 @@ class HpcController:
                 return
             scan = run_blocking(self.win, IP.scan_remote, client, target, refs,
                                 label="Checking the container folder…")
+        self._apply_container_scan(target, scan)
+
+    def _active_local_pulls(self) -> set:
+        return {k for k, e in self._container_pulls.items() if e["proc"].poll() is None}
+
+    def _poll_container_states(self) -> None:
+        """The timer's check while a download runs. Same scan as :meth:`_refresh_container_states`, but
+        silent: nothing is shown and input is not blocked, so a slow download is not a stream of busy
+        dialogs. Skipped when the previous check has not returned; a result for a resource that is no
+        longer the current one is dropped."""
+        if self._poll_in_flight:
+            return
+        refs = _container_refs()
+        target = self.jobs_panel.current_cluster_target()
+        client = None if target is None or target.is_local else self.jobs_panel.resource_client()
+        if (not refs or target is None or not target.work_dir
+                or (not target.is_local and client is None)):
+            self._refresh_container_states()        # nothing to scan: only updates the "unknown" display
+            return
+        self._poll_in_flight = True
+
+        def done(scan):
+            self._poll_in_flight = False
+            current = self.jobs_panel.current_cluster_target()
+            if current is None or (current.name, current.work_dir) != (target.name, target.work_dir):
+                return
+            self._apply_container_scan(target, scan)
+
+        def failed(exc):
+            self._poll_in_flight = False
+
+        if target.is_local:
+            run_quietly(IP.scan_local, target, refs, self._active_local_pulls(),
+                        on_done=done, on_error=failed)
+        else:
+            run_quietly(IP.scan_remote, client, target, refs, on_done=done, on_error=failed)
+
+    def _apply_container_scan(self, target, scan) -> None:
+        """Show a finished scan: the job-kind list, a log line when a download finishes or fails, and
+        whether the poll keeps running."""
         if scan.error:
-            self.jobs_panel.append_log(f"Could not read the container folder: {scan.error}")
+            if scan.error != self._last_scan_error:        # once per distinct problem, not every poll
+                self.jobs_panel.append_log(f"Could not read the container folder: {scan.error}")
+            self._last_scan_error = scan.error
+        else:
+            self._last_scan_error = ""
 
         previous = self._container_states
         self._container_states = dict(scan.states)
         self.jobs_panel.set_container_states(
-            {k: (v.state, v.detail) for k, v in scan.states.items()}, can_download=True,
+            {k: (v.state, IP.format_size(v.size) if v.state == IP.READY else v.detail)
+             for k, v in scan.states.items()}, can_download=True,
             folder=container_dir(target))
         for key, st in scan.states.items():
             was = previous.get(key)
@@ -912,6 +989,44 @@ class HpcController:
             return True
         st = self._container_states.get(key)
         return st is not None and st.state == IP.READY
+
+    def _on_delete_container(self, key: str) -> None:
+        """Delete a downloaded image from the resource (its ``.sif`` and its download folder). Refused while
+        a run of that job kind is still queued or running, since a job that has not started yet would
+        find its image gone."""
+        kind = JK.get(key)
+        target = self.jobs_panel.current_cluster_target()
+        if kind is None or not kind.image_ref or target is None:
+            return
+        busy = [run for run, status in self._run_rows
+                if run.startswith(f"{key}/") and status.strip().lower() in _ACTIVE_RUN_STATES]
+        if busy:
+            QMessageBox.warning(self.win, "Delete container",
+                f"The {kind.label} container is still needed by {', '.join(busy)}. "
+                "Delete it once that run has finished or been cancelled.")
+            return
+        state = self._container_states.get(key)
+        size = f" ({IP.format_size(state.size)})" if state is not None and state.size else ""
+        where = (str(IP.local_container_dir(target)) if target.is_local
+                 else f"{target.host_alias}:{container_dir(target)}")
+        if QMessageBox.question(self.win, "Delete container",
+                f"Delete the {kind.label} container{size} from {where}?\n\n"
+                "It can be downloaded again later.") != QMessageBox.Yes:
+            return
+        client = None
+        if not target.is_local:
+            client = self.jobs_panel.resource_client()
+            if client is None:
+                QMessageBox.warning(self.win, "Jobs", "Connect to the resource first.")
+                return
+        res = run_blocking(self.win, IP.delete_image, client, target, kind.image_ref,
+                           label="Deleting the container…")
+        if not res.ok:
+            QMessageBox.critical(self.win, "Delete failed", res.error)
+            self.jobs_panel.append_log(f"Could not delete the {kind.label} container: {res.error}")
+            return
+        self.jobs_panel.append_log(f"Deleted the {kind.label} container from {where}.")
+        self._refresh_container_states()
 
     def _on_download_container(self, key: str) -> None:
         """A row's Download button: download that kind's image to the resource's container folder. On a
@@ -1054,26 +1169,37 @@ class HpcController:
             # plain data comes back; the widgets are updated below.
             rows: list = []
             error = ""
+            # Runs live in <work_dir>/<job kind>/<name>. Only the job kinds' own folders are read,
+            # and only those that exist: the container folder and anything else the user keeps in
+            # the work directory is never taken for a run.
             if target.is_local:
                 base = Path(target.work_dir)
-                if base.exists():
-                    for child in sorted(base.iterdir()):
-                        # Dot-prefixed = ProtHub's own bookkeeping, not a job --
-                        # the container folder (.prothub_containers, see image_pull.py)
-                        # lives at a dot-prefixed sibling of real job folders for
-                        # exactly this reason.
+                for kind in JK.all_keys():
+                    kind_dir = base / kind
+                    if not kind_dir.is_dir():
+                        continue
+                    for child in sorted(kind_dir.iterdir()):
                         if child.is_dir() and not child.name.startswith("."):
-                            rows.append((child.name, self._local_job_status_text(child)))
+                            rows.append((run_relpath(kind, child.name), self._local_job_status_text(child)))
             else:
                 listing = HPC.list_remote_dir(client, target.work_dir)
                 if listing.ok:
+                    present = {e.name for e in listing.entries if e.is_dir}
                     # Resolve every entry's real status up front (not a "refresh
                     # for status" placeholder) -- this runs right after Connect
                     # (via targetChanged), so the list is already accurate on
                     # login instead of needing a manual per-row refresh first.
-                    for entry in listing.entries:
-                        if entry.is_dir and not entry.name.startswith("."):
-                            rows.append((entry.name, self._remote_job_status_text(client, target, entry.name)))
+                    for kind in JK.all_keys():
+                        if kind not in present:
+                            continue
+                        inside = HPC.list_remote_dir(client, posixpath.join(target.work_dir, kind))
+                        if not inside.ok:
+                            error = f"Could not list {kind} runs: {inside.error}"
+                            continue
+                        for entry in inside.entries:
+                            if entry.is_dir and not entry.name.startswith("."):
+                                run = run_relpath(kind, entry.name)
+                                rows.append((run, self._remote_job_status_text(client, target, run)))
                 else:
                     error = f"Could not list simulations: {listing.error}"
             return rows, error
@@ -1081,6 +1207,7 @@ class HpcController:
         rows, error = run_blocking(self.win, _gather, label="Reading the simulation list…")
         if error:
             self.jobs_panel.append_log(error)
+        self._run_rows = list(rows)
 
         self.jobs_panel.set_sim_runs(rows)
         selected = self.jobs_panel.selected_sim_name()
@@ -1148,7 +1275,7 @@ class HpcController:
                 f"Could not read {psf_path.name} together with {pdb_path.name}.")
             return
 
-        comp = Component(self.ctx.asm._unique_name(name), u, source=pdb_path)
+        comp = Component(self.ctx.asm._unique_name(run_leaf(name)), u, source=pdb_path)
         comp.psf_path = psf_path
         comp.psf_pdb_path = pdb_path
         self.win._run(C.AddComponent(self.ctx.asm, comp, f"Load '{name}' input structure"))
@@ -1221,7 +1348,7 @@ class HpcController:
         except Exception as exc:
             QMessageBox.critical(self.win, "Load structure failed", f"Could not read {struct_path.name}: {exc}")
             return
-        comp = Component(self.ctx.asm._unique_name(name), u, source=struct_path)
+        comp = Component(self.ctx.asm._unique_name(run_leaf(name)), u, source=struct_path)
         self.win._run(C.AddComponent(self.ctx.asm, comp, f"Load '{name}' pulled structure"))
         self.win.structure_panel.select(comp.name)
 

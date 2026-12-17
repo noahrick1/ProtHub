@@ -559,7 +559,7 @@ def phase_sim_setup():
         win.jobs_panel.select_cluster_target("local-target")
         app.processEvents()
         # emulate "the curated containers were already downloaded" for the local target
-        _cdir = local_work_dir / ".prothub_containers"
+        _cdir = local_work_dir / "containers"
         _cdir.mkdir(parents=True, exist_ok=True)
         for _ref in CTL_MOD._container_refs().values():
             (_cdir / CJ_MOD.sif_name(_ref)).write_text("sif")
@@ -577,16 +577,21 @@ def phase_sim_setup():
         finally:
             HE_MOD.stage_project = orig_stage
 
-        # A dot-prefixed sibling folder (core.image_pull's own cache
-        # directory, .prothub_image_cache) is ProtHub's own bookkeeping, not
-        # a job -- must never show up as a fake row in the Runs list.
+        # Runs live in <work_dir>/<job kind>/<name>. Only the job kinds' own folders are read: the
+        # container folder, a dot-prefixed bookkeeping folder and any unrelated folder the user keeps in
+        # the work directory must never show up as fake rows in the Runs list, and neither must
+        # bookkeeping inside a kind folder.
         (local_work_dir / ".prothub_image_cache").mkdir(parents=True, exist_ok=True)
+        (local_work_dir / "notes" / "old_run").mkdir(parents=True, exist_ok=True)
+        (local_work_dir / "namd" / ".prothub_scratch").mkdir(parents=True, exist_ok=True)
 
         win._on_refresh_sim_list()
         local_names = [win.jobs_panel.sim_run_list.item(i).data(Qt.UserRole)
                        for i in range(win.jobs_panel.sim_run_list.count())]
-        assert "test_equi" in local_names, local_names
-        assert ".prothub_image_cache" not in local_names, local_names
+        assert "namd/test_equi" in local_names, local_names
+        assert all(n.split("/")[0] in ("namd", "container", "boltz2", "gromacs") for n in local_names), local_names
+        assert not any(n.endswith(".prothub_scratch") or "notes" in n or "containers" in n for n in local_names), local_names
+        assert (local_work_dir / "namd" / "test_equi").is_dir(), "a run is staged into its kind folder"
         print("LOCAL RUN SIMULATION + LIST DISCOVERY UI OK")
 
         # -- Job-kind picker: four registered kinds (namd, boltz2, gromacs,
@@ -657,7 +662,7 @@ def phase_sim_setup():
             win.hpc_ctl._refresh_container_states()
             app.processEvents()
             b = kl.row_info("boltz2")
-            assert b["selectable"] and not b["grey"] and not b["button_visible"], b
+            assert b["selectable"] and not b["grey"] and b["button_text"] == "Delete", b
             assert not win.hpc_ctl._container_poll.isActive()
             assert win.jobs_panel.select_job_kind("boltz2")
             win.jobs_panel.select_job_kind("container")
@@ -729,7 +734,7 @@ def phase_sim_setup():
             app.processEvents()
         finally:
             HE_MOD.stage_project = orig_stage2
-        dest = local_work_dir / "container_test"
+        dest = local_work_dir / "container" / "container_test"
         for _ in range(50):
             if (dest / "local_run.log").exists() and (dest / "local_run.log").read_text():
                 break
@@ -819,7 +824,7 @@ def phase_sim_setup():
             u.atoms.positions = np.zeros((3, 3), dtype=float)
             return u
 
-        local_input_dir = local_work_dir / "test_equi" / "input"
+        local_input_dir = local_work_dir / "namd" / "test_equi" / "input"
         local_input_dir.mkdir(parents=True, exist_ok=True)
         (local_input_dir / "sim.psf").write_text("")
         (local_input_dir / "sim.pdb").write_text("")
@@ -829,7 +834,7 @@ def phase_sim_setup():
         IOPDB_MOD.load_psf_pdb_universe = lambda psf, pdb: fake_u
         try:
             n_before = len(win.ctx.asm.names())
-            win._on_load_sim_structure("test_equi")
+            win._on_load_sim_structure("namd/test_equi")
             assert len(win.ctx.asm.names()) == n_before + 1, win.ctx.asm.names()
             new_comp = win.ctx.asm.get(win.ctx.asm.names()[-1])
             assert new_comp is not None and new_comp.universe is fake_u
@@ -847,7 +852,7 @@ def phase_sim_setup():
                 lambda parent, title, msg: seen.update(title=title, msg=msg))
             try:
                 n_before2 = len(win.ctx.asm.names())
-                win._on_load_sim_structure("test_equi")
+                win._on_load_sim_structure("namd/test_equi")
                 assert len(win.ctx.asm.names()) == n_before2, (
                     "an ambiguous input/ (2 PSFs) must not add a component")
                 assert "2 PSF" in seen.get("msg", ""), seen
@@ -878,7 +883,7 @@ def phase_sim_setup():
         local_status_path.write_text('{"state": "running", "message": "Running 01_minimize."}')
 
         row = next(i for i in range(win.jobs_panel.sim_run_list.count())
-                  if win.jobs_panel.sim_run_list.item(i).data(Qt.UserRole) == "test_equi")
+                  if win.jobs_panel.sim_run_list.item(i).data(Qt.UserRole) == "namd/test_equi")
         win.jobs_panel.sim_run_list.setCurrentRow(row)
         app.processEvents()
         assert win.jobs_panel.stage_label.text() == "Stage: running", win.jobs_panel.stage_label.text()
@@ -915,6 +920,12 @@ def phase_sim_setup():
         def _fake_list_remote_dir_empty(client, path=""):
             return HPC_MOD.ListDirResult(True, path=path, entries=[])
 
+        ensured_dirs = []
+
+        def _fake_ensure_remote_dir(client, remote_dir):
+            ensured_dirs.append(remote_dir)
+            return HPC_MOD.EnsureDirResult(True, created=True)
+
         def _fake_push_directory(client, local_dir, remote_dir, progress=None):
             push_calls.append((str(local_dir), remote_dir))
             return HPC_MOD.PushResult(True, n_files=3, n_bytes=42, remote_dir=remote_dir)
@@ -930,6 +941,8 @@ def phase_sim_setup():
         orig_push = HPC_MOD.push_directory
         orig_submit = HPC_MOD.submit_job
         orig_write = HPC_MOD.write_remote_text
+        orig_ensure = HPC_MOD.ensure_remote_dir
+        HPC_MOD.ensure_remote_dir = _fake_ensure_remote_dir
         HPC_MOD.list_remote_dir = _fake_list_remote_dir_empty
         HPC_MOD.push_directory = _fake_push_directory
         HPC_MOD.submit_job = _fake_submit_job
@@ -944,11 +957,14 @@ def phase_sim_setup():
             win.hpc_ctl._refresh_container_states()
 
             win._on_run_simulation()
-            assert push_calls and push_calls[0][1] == "/remote/work/test_equi", push_calls
-            assert write_calls and write_calls[0] == ("/remote/work/test_equi/.prothub_job_id", "999888"), write_calls
+            assert ensured_dirs == ["/remote/work/namd"], ("the job-kind folder is checked for/created first", ensured_dirs)
+            assert "Created the namd folder" in win.jobs_panel.log_view.toPlainText()
+            assert push_calls and push_calls[0][1] == "/remote/work/namd/test_equi", push_calls
+            assert write_calls and write_calls[0] == ("/remote/work/namd/test_equi/.prothub_job_id", "999888"), write_calls
         finally:
             HPC_MOD.list_remote_dir, HPC_MOD.push_directory, HPC_MOD.submit_job, HPC_MOD.write_remote_text = (
                 orig_lrd, orig_push, orig_submit, orig_write)
+            HPC_MOD.ensure_remote_dir = orig_ensure
         print("REMOTE RUN SIMULATION (PUSH + SUBMIT + JOB-ID MARKER) UI OK")
 
         # -- Simulation list discovery (scan the remote work dir) + status,
@@ -961,13 +977,14 @@ def phase_sim_setup():
         job_state = {"state": "RUNNING"}
 
         def _fake_list_remote_dir_one(client, path=""):
-            # ".prothub_image_cache" alongside a real job folder -- must
-            # never surface as a fake row (see core.image_pull's own
-            # dot-prefixed cache directory convention).
-            return HPC_MOD.ListDirResult(True, path=path, entries=[
-                HPC_MOD.RemoteEntry(name="test_equi", is_dir=True),
-                HPC_MOD.RemoteEntry(name=".prothub_image_cache", is_dir=True),
-            ])
+            # The work directory holds the job-kind folder, the container folder and an unrelated
+            # folder; only the kind folder is read for runs. ".prothub_image_cache" next to a real run
+            # must never surface as a fake row either.
+            def entry(n):
+                return HPC_MOD.RemoteEntry(name=n, is_dir=True)
+            names = {"/remote/work": ["namd", "containers", "notes"],
+                     "/remote/work/namd": ["test_equi", ".prothub_image_cache"]}.get(path, [])
+            return HPC_MOD.ListDirResult(True, path=path, entries=[entry(n) for n in names])
 
         def _fake_read_remote_text(client, remote_path):
             return "999888" if remote_path.endswith(".prothub_job_id") else None
@@ -985,11 +1002,13 @@ def phase_sim_setup():
         try:
             win._on_refresh_sim_list()
             row = next((i for i in range(win.jobs_panel.sim_run_list.count())
-                       if win.jobs_panel.sim_run_list.item(i).data(Qt.UserRole) == "test_equi"), None)
+                       if win.jobs_panel.sim_run_list.item(i).data(Qt.UserRole) == "namd/test_equi"), None)
             assert row is not None, "discovered work-dir subfolder must appear in the list"
-            cache_row = next((i for i in range(win.jobs_panel.sim_run_list.count())
-                       if win.jobs_panel.sim_run_list.item(i).data(Qt.UserRole) == ".prothub_image_cache"), None)
-            assert cache_row is None, "dot-prefixed entries are ProtHub's own bookkeeping, not a job"
+            listed = [win.jobs_panel.sim_run_list.item(i).data(Qt.UserRole)
+                      for i in range(win.jobs_panel.sim_run_list.count())]
+            assert listed == ["namd/test_equi"], (
+                "only runs inside job-kind folders are listed: not the container folder, an unrelated "
+                "folder, or ProtHub's dot-prefixed bookkeeping", listed)
             assert "RUNNING" in win.jobs_panel.sim_run_list.item(row).text(), (
                 "the list-wide refresh (as run automatically on Connect) must already show "
                 "the real job state, not a placeholder needing a separate manual refresh",
@@ -997,7 +1016,7 @@ def phase_sim_setup():
 
             # per-row "Refresh status" must still pick up a state change too.
             job_state["state"] = "COMPLETED"
-            win._on_refresh_sim_status("test_equi")
+            win._on_refresh_sim_status("namd/test_equi")
             assert "COMPLETED" in win.jobs_panel.sim_run_list.item(row).text(), (
                 win.jobs_panel.sim_run_list.item(row).text())
         finally:
@@ -1027,11 +1046,11 @@ def phase_sim_setup():
         IOPDB_MOD.load_psf_pdb_universe = lambda psf, pdb: fake_u2
         try:
             n_before3 = len(win.ctx.asm.names())
-            win._on_load_sim_structure("test_equi")
-            assert remote_pull_calls == ["/remote/work/test_equi/input"], remote_pull_calls
+            win._on_load_sim_structure("namd/test_equi")
+            assert remote_pull_calls == ["/remote/work/namd/test_equi/input"], remote_pull_calls
             assert len(win.ctx.asm.names()) == n_before3 + 1, win.ctx.asm.names()
             new_comp2 = win.ctx.asm.get(win.ctx.asm.names()[-1])
-            expected_dir = HPC_CTL_MOD.PULLED_JOBS_DIR / "test-target" / "test_equi"
+            expected_dir = HPC_CTL_MOD.PULLED_JOBS_DIR / "test-target" / "namd" / "test_equi"
             assert new_comp2.psf_path == expected_dir / "sim.psf", new_comp2.psf_path
             assert new_comp2.psf_pdb_path == expected_dir / "sim.pdb", new_comp2.psf_pdb_path
         finally:
@@ -1044,7 +1063,7 @@ def phase_sim_setup():
         # container-native contract the local case above already exercises
         # -- no more stage-directory/log-file discovery on ProtHub's side.
         def _fake_read_remote_text_status(client, remote_path):
-            if remote_path == "/remote/work/test_equi/status.json":
+            if remote_path == "/remote/work/namd/test_equi/status.json":
                 return '{"state": "running", "message": "Running 01_minimize."}'
             if remote_path.endswith(".prothub_job_id"):
                 return "999888"
@@ -1054,7 +1073,7 @@ def phase_sim_setup():
         HPC_MOD.read_remote_text = _fake_read_remote_text_status
         try:
             row2 = next(i for i in range(win.jobs_panel.sim_run_list.count())
-                       if win.jobs_panel.sim_run_list.item(i).data(Qt.UserRole) == "test_equi")
+                       if win.jobs_panel.sim_run_list.item(i).data(Qt.UserRole) == "namd/test_equi")
             win.jobs_panel.sim_run_list.setCurrentRow(-1)  # ensure a real change fires below
             app.processEvents()
             win.jobs_panel.sim_run_list.setCurrentRow(row2)
@@ -1071,7 +1090,7 @@ def phase_sim_setup():
         pull_dest = Path(tempfile.mkdtemp()) / "pulled"
 
         def _fake_pull_directory(client, remote_dir, local_dir, progress=None):
-            assert remote_dir == "/remote/work/test_equi", remote_dir
+            assert remote_dir == "/remote/work/namd/test_equi", remote_dir
             Path(local_dir).mkdir(parents=True, exist_ok=True)
             return HPC_MOD.PullResult(True, n_files=2, n_bytes=10, local_dir=local_dir)
 
@@ -1080,7 +1099,7 @@ def phase_sim_setup():
         HPC_MOD.pull_directory = _fake_pull_directory
         QFileDialog.getExistingDirectory = staticmethod(lambda *a, **kw: str(pull_dest))
         try:
-            win._on_pull_sim("test_equi")
+            win._on_pull_sim("namd/test_equi")
             assert pull_dest.exists()
         finally:
             HPC_MOD.pull_directory = orig_pull
@@ -1162,7 +1181,7 @@ def phase_sim_setup():
         # -- Delete: confirmation-gated, deletes on the resource (remote) or
         # on disk (local), then re-scans the list either way.
         def _fake_delete_remote_dir(client, remote_dir):
-            assert remote_dir == "/remote/work/test_equi", remote_dir
+            assert remote_dir == "/remote/work/namd/test_equi", remote_dir
             return HPC_MOD.DeleteResult(True)
 
         orig_delete = HPC_MOD.delete_remote_dir
@@ -1170,20 +1189,20 @@ def phase_sim_setup():
         HPC_MOD.delete_remote_dir = _fake_delete_remote_dir
         QMessageBox.question = staticmethod(lambda *a, **kw: QMessageBox.Yes)
         try:
-            win._on_delete_sim("test_equi")
+            win._on_delete_sim("namd/test_equi")
         finally:
             HPC_MOD.delete_remote_dir = orig_delete
             QMessageBox.question = orig_question
         print("REMOTE DELETE SIMULATION UI OK")
 
-        local_sim_dir = local_work_dir / "test_equi"
+        local_sim_dir = local_work_dir / "namd" / "test_equi"
         assert local_sim_dir.exists()
         win.jobs_panel.select_cluster_target("local-target")
         app.processEvents()
         orig_question2 = QMessageBox.question
         QMessageBox.question = staticmethod(lambda *a, **kw: QMessageBox.Yes)
         try:
-            win._on_delete_sim("test_equi")
+            win._on_delete_sim("namd/test_equi")
         finally:
             QMessageBox.question = orig_question2
         assert not local_sim_dir.exists()

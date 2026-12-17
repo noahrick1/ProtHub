@@ -104,9 +104,58 @@ def test_on_main_thread_and_nesting():
     print("ON_MAIN_THREAD + NESTING OK")
 
 
+def test_run_quietly():
+    """A status poll: off the UI thread, no wait cursor and no dialog, input stays live, callbacks land on the
+    UI thread, and it never overlaps a run_blocking call."""
+    shown = []
+    real_show = BG._BusyDialog.show
+    BG._BusyDialog.show = lambda self: shown.append(1)
+    seen = {}
+    try:
+        def work(x):
+            seen["worker"] = threading.get_ident()
+            time.sleep(0.6)                              # longer than the busy-dialog delay
+            return x * 2
+        done = []
+        BG.run_quietly(work, 21, on_done=lambda r: (seen.update(cb=threading.get_ident()), done.append(r)))
+        assert not done, "run_quietly must return before the work finishes"
+        assert QApplication.overrideCursor() is None, "a quiet run must not set the wait cursor"
+        t = time.monotonic()
+        while not done and time.monotonic() - t < 5:
+            assert QApplication.overrideCursor() is None
+            app.processEvents(); time.sleep(0.01)
+        assert done == [42], done
+        assert seen["worker"] != MAIN and seen["cb"] == MAIN, "work off the UI thread, callback on it"
+        assert not shown, "a quiet run must never show the busy dialog"
+
+        errors = []
+        BG.run_quietly(lambda: 1 / 0, on_done=lambda r: errors.append("done"),
+                       on_error=lambda e: errors.append(type(e).__name__))
+        t = time.monotonic()
+        while not errors and time.monotonic() - t < 5:
+            app.processEvents(); time.sleep(0.01)
+        assert errors == ["ZeroDivisionError"], errors
+
+        # a run_blocking issued while a quiet run holds the connection waits for it, and both finish
+        order, started = [], threading.Event()
+
+        def quiet():
+            started.set()
+            time.sleep(0.4)
+            order.append("quiet")
+        BG.run_quietly(quiet, on_done=lambda r: None)
+        assert started.wait(5), "the quiet run never started"
+        BG.run_blocking(None, lambda: order.append("blocking"))
+        assert order == ["quiet", "blocking"], order
+    finally:
+        BG._BusyDialog.show = real_show
+    print("RUN_QUIETLY OK")
+
+
 test_result_args_and_exception()
 test_runs_off_ui_thread_and_ui_stays_alive()
 test_busy_dialog_only_for_long_calls()
 test_on_main_thread_and_nesting()
+test_run_quietly()
 print("\nALL BACKGROUND TESTS PASSED")
 app.quit()

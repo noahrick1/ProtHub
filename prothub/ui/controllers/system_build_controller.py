@@ -47,6 +47,7 @@ from prothub.core import loop_minimize as LM
 from prothub.core import metals as MET
 from prothub.core import disulfides as DIS
 from prothub.core import provenance as PROV
+from prothub.core import solvate as SV
 from prothub.core import trajectory as TR
 from prothub.builds.charmm import backend as BK
 from prothub.builds.charmm import patches as PA
@@ -110,6 +111,7 @@ class SystemBuildController:
         self.system_build_panel.metalSelectionChanged.connect(
             lambda: self.win._highlight_identities(self.system_build_panel.current_metal_identities()))
         self.system_build_panel.generateRequested.connect(self._on_generate_psf)
+        self.system_build_panel.neutralizeRequested.connect(self._on_neutralize)
         self.system_build_panel.generatePdbqtRequested.connect(self._on_generate_pdbqt)
         self.system_build_panel.reviewSolventRequested.connect(
             lambda: self.win._on_review_solvent())
@@ -1143,6 +1145,7 @@ class SystemBuildController:
         here."""
         if comp is None:
             comp = self.win._export_target()
+        self._refresh_neutralize_state(comp)
         if comp is None:
             for key in ("coverage", "protonation", "disulfides", "metals", "aliases"):
                 self.system_build_panel.set_readiness(key, "unknown", "No structure selected.")
@@ -1552,6 +1555,123 @@ class SystemBuildController:
                                  res.error or "See log.")
             self.system_build_panel.set_status("AMBER topology generation failed — see dialog.")
             self.win.statusBar().showMessage("AMBER topology generation failed.")
+
+    # ============================================================ neutralize
+
+    @staticmethod
+    def _topology_kind(comp) -> Optional[str]:
+        """"psf" / "amber" when ``comp`` has that built topology attached, else None."""
+        if comp.psf_path is not None:
+            return "psf"
+        if "amber" in comp.artifacts:
+            return "amber"
+        return None
+
+    def _refresh_neutralize_state(self, comp=None) -> None:
+        """Enable Neutralize only for a structure with a topology, and say what
+        it will do -- the net charge is read from that topology, so without one
+        there is nothing to read."""
+        panel = self.system_build_panel
+        if comp is None:
+            comp = self.win._export_target()
+        if comp is None:
+            panel.set_neutralize_state(False, "Select a structure first.")
+            return
+        kind = self._topology_kind(comp)
+        if kind is None:
+            panel.set_neutralize_state(
+                False, "This structure has no topology yet. Generate it first: the net "
+                       "charge, including lipids and ligands, is read from it.")
+            return
+        charge = SV.topology_charge(comp.universe)
+        if charge is None:
+            text = "Topology attached; its net charge is read when you press Neutralize."
+        elif abs(charge - round(charge)) < 0.1 and round(charge) == 0:
+            text = "The topology's net charge is already zero."
+        else:
+            text = f"The topology's net charge is {charge:+.2f} e."
+        if kind == "amber":
+            text += " AMBER: ions are placed, then the topology must be generated again."
+        panel.set_neutralize_state(True, text)
+
+    def _on_neutralize(self) -> None:
+        """Add counter-ions so the selected structure's topology is neutral.
+
+        The charge is the exact sum of the PSF/prmtop's own atom charges. Ions
+        replace waters (pure geometry). For a CHARMM PSF the PSF is edited in
+        place -- each replaced water's oxygen becomes the ion -- so confirmed
+        disulfides/metal patches survive and no scan goes stale. An AMBER
+        prmtop would need new LJ types, so there the ions are placed and the
+        topology is detached for the user to generate again."""
+        comp = self.win._export_target()
+        panel = self.system_build_panel
+        if comp is None:
+            panel.set_status("Select a structure first.")
+            return
+        kind = self._topology_kind(comp)
+        if kind is None:
+            panel.set_status("Generate a topology first -- the net charge is read from it.")
+            return
+
+        def _work():
+            source = comp.universe
+            if kind == "psf" and SV.topology_charge(source) is None:
+                source = AK.get("psf").load(comp.artifacts["psf"])   # attached PSF: charges live there
+            if source is None:
+                return None, None, "Could not load the attached topology."
+            charge = SV.topology_charge(source)
+            if charge is None:
+                return None, None, "The topology carries no atom charges."
+            res = SV.neutralize(source, charge, target="charmm" if kind == "psf" else "amber")
+            topo = None
+            if res.ok and res.n_ions_added and kind == "psf":
+                topo = _charmm_resync.add_ions_to_psf(
+                    comp.psf_path, res.keep_indices, res.ion_indices,
+                    res.ion_resname, res.universe)
+            return charge, res, topo
+
+        self.win.statusBar().showMessage("Neutralizing… this can take a moment")
+        charge, res, topo = run_blocking(self.win, _work, label="Adding ions…")
+        if charge is None:
+            panel.set_status(topo if isinstance(topo, str) else res or "Could not read the charge.")
+            QMessageBox.warning(self.win, "Neutralize", panel.status.text())
+            return
+        if not res.ok:
+            QMessageBox.critical(self.win, "Neutralize failed", res.error or "See log.")
+            panel.set_status("Neutralize failed — see dialog.")
+            return
+        if res.n_ions_added == 0:
+            panel.set_status(f"'{comp.name}' is already neutral (charge {charge:+.2f} e).")
+            self.win.statusBar().showMessage("Already neutral — no ions added.")
+            return
+        if res.warnings:
+            QMessageBox.warning(self.win, "Neutralize — charge not a whole number",
+                                "\n".join(res.warnings))
+
+        text = f"Neutralize '{comp.name}' (+{res.n_ions_added} {res.ion_resname})"
+        new_comp, note = None, ""
+        if topo is not None:
+            psf_path, pdb_path = topo
+            new_u = run_blocking(self.win, AK.get("psf").load,
+                                 AK.Artifact(kind="psf", paths={"psf": psf_path, "pdb": pdb_path}),
+                                 label="Loading the new PSF…")
+            if new_u is not None:
+                new_comp = self.win._add_derived_component(
+                    comp, new_u, f"{comp.name}_ionized", text,
+                    psf_path=psf_path, pdb_path=pdb_path)
+                self.ctx._last_psf, self.ctx._last_pdb = psf_path, pdb_path
+        if new_comp is None:
+            new_comp = self.win._add_derived_component(
+                comp, res.universe, f"{comp.name}_ionized", text)
+            note = (" Its topology was detached; generate it again." if kind == "amber" else
+                    " The PSF could not be updated, so it was detached; generate it again.")
+        panel.set_status(
+            f"Neutralized '{comp.name}' → new structure '{new_comp.name}': charge "
+            f"{res.charge_before:+.2f} → {res.charge_after:+.2f} e (+{res.n_ions_added} "
+            f"{res.ion_resname}).{note}")
+        self.win.statusBar().showMessage(
+            f"Neutralized '{comp.name}' → '{new_comp.name}' "
+            f"(+{res.n_ions_added} ions; original kept, hidden).")
 
     def _gather_docking_chemistry(self, comp):
         """Confirmed protonation Verdicts + disulfide pairs, filtered for

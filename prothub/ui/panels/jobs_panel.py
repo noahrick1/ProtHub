@@ -684,6 +684,7 @@ class JobsPanel(QGroupBox):
 
     targetChanged = Signal()
     downloadContainerRequested = Signal(str)        # job-kind key whose container to download to the resource
+    deleteContainerRequested = Signal(str)          # job-kind key whose downloaded container to delete
     refreshContainersRequested = Signal()           # re-check which containers the resource has
     boltz2UseCurrentStructureRequested = Signal()   # export the selected structure as the Boltz-2 template
     gromacsPrepareRequested = Signal(object)        # list of stage kinds to render .mdp files for
@@ -850,6 +851,7 @@ class JobsPanel(QGroupBox):
         self.job_kind_list = JobKindList()
         self.job_kind_list.kindChanged.connect(lambda key: self.jobKindChanged.emit(key or self.current_job_kind()))
         self.job_kind_list.downloadRequested.connect(self.downloadContainerRequested.emit)
+        self.job_kind_list.deleteRequested.connect(self.deleteContainerRequested.emit)
         self.job_kind_list.refreshRequested.connect(self.refreshContainersRequested.emit)
         cfg_lay.addWidget(self.job_kind_list)
 

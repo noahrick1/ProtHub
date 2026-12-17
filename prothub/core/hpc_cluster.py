@@ -46,6 +46,9 @@ class ClusterTarget:
     work_dir: str = ""                   # base directory (local path if is_local, else a
                                           # remote path) all of this target's simulations
                                           # live under, one subfolder per simulation name
+    pull_method: str = "login"           # how a container download runs on a remote resource:
+                                          # "login" = detached on the login node over SSH (no
+                                          # scheduler involved), "job" = a small Slurm job
     scanned_partitions: List[str] = field(default_factory=list)  # cached "Scan" result —
     scanned_modules: List[str] = field(default_factory=list)     # so reopening Resource
                                           # setup doesn't need to reconnect/rescan every
@@ -84,14 +87,26 @@ def upsert_target(target: ClusterTarget, path: Path | None = None) -> None:
 
 
 # Where a resource keeps the container images ProtHub downloaded for it: one ``<name>.sif`` per
-# image, under the target's work directory. Dot-prefixed, like ProtHub's other bookkeeping, so the
-# Runs list never shows it as a job.
-CONTAINER_DIR_NAME = ".prothub_containers"
+# image, under the target's work directory. A plain visible folder, so the images can be seen and
+# deleted by hand; the Runs list ignores it because only job-kind folders are read as runs.
+CONTAINER_DIR_NAME = "containers"
 
 
 def container_dir(target: ClusterTarget) -> str:
-    """The resource's container folder as a path (``<work_dir>/.prothub_containers``)."""
+    """The resource's container folder as a path (``<work_dir>/containers``)."""
     return posixpath.join(target.work_dir, CONTAINER_DIR_NAME)
+
+
+def run_relpath(job_kind: str, name: str) -> str:
+    """A run's folder relative to the work directory: ``<job kind>/<run name>``. Runs are grouped by
+    the kind of job that produced them. This relative path is also how the Runs list and every
+    handler identify a run, so ``<work_dir>/<run_relpath>`` is always its folder."""
+    return posixpath.join(job_kind, name)
+
+
+def run_leaf(run: str) -> str:
+    """The run's own name, without its job-kind folder (``namd/test_equi`` -> ``test_equi``)."""
+    return run.rsplit("/", 1)[-1]
 
 
 def shell_path(path: str) -> str:

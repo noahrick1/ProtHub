@@ -132,13 +132,10 @@ class ModelingPanel(QGroupBox):
         lay.addStretch(1)
 
     def add_waterbox_section(self, widget) -> None:
-        """Host the WaterboxPanel (solvate/neutralize) -- it runs directly
-        on the selected structure's Universe (core.solvate: gmx solvate +
-        core.residue_charge/ion_placement for neutralization), no PSF/
-        prmtop needed, so it belongs among this tab's other pre-topology,
-        force-field-agnostic steps rather than System building (where it
-        used to live, back when solvation/ionization still needed VMD and
-        an already-built PSF)."""
+        """Host the WaterboxPanel (solvate) -- it runs directly on the selected
+        structure's Universe (core.solvate: gmx solvate), no PSF/prmtop
+        needed, so it belongs among this tab's other pre-topology steps.
+        Neutralizing needs a built topology and lives on System building."""
         self.waterbox_section = CollapsibleSection("Waterbox", widget)
         self._body_layout.insertWidget(self._guest_index, self.waterbox_section)
         self._guest_index += 1

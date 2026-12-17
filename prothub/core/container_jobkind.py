@@ -109,19 +109,50 @@ def invocation_for(spec: ContainerJobSpec) -> Callable[[str, str], str]:
     return _invocation
 
 
+# A pull that has not finished in this long is stopped, not left holding its slot.
+PULL_TIMEOUT_S = 3000
+
+# How the pull stays out of the way of the machine it runs on. A pull is a one-off, low-priority task: it
+# must not be able to wedge a node that is also running other people's work.
+#   * Everything the runtime writes -- its blob cache, its build directory and its own "home" (so it never
+#     touches ~/.singularity) -- is a private directory under $TMPDIR (node-local scratch under Slurm).
+#     On a cluster whose home is on a shared parallel filesystem the default cache location can leave the
+#     pull idle and impossible to kill, which in turn leaves the node unable to take new jobs.
+#   * The image is built on that local disk and only copied to the shared folder once it is complete, so
+#     the shared filesystem sees one sequential write, not a build.
+#   * It runs at the lowest CPU priority and under a hard time limit (killed outright shortly after).
+#   * The copy goes to a name unique to this job and is renamed into place, so overlapping pulls of the
+#     same image cannot corrupt each other and a ``.sif`` that exists is always complete.
+_PULL_LINES = (
+    'mkdir -p "$PROTHUB_CONTAINER_DIR"',
+    'PART="$SIF.part.${SLURM_JOB_ID:-$$}"',
+    'PULL_SCRATCH=$(mktemp -d "${TMPDIR:-/tmp}/prothub-pull.XXXXXX") || exit 1',
+    "trap 'rm -rf \"$PULL_SCRATCH\"; rm -f \"$PART\"' EXIT",
+    'mkdir -p "$PULL_SCRATCH/home"',
+)
+
+
 def pull_invocation(image_ref: str) -> Callable[[str, str], str]:
     """A ``cluster_invocation`` callable (same shape as :func:`invocation_for`'s own) that downloads
     `image_ref` as ``$PROTHUB_CONTAINER_DIR/<name>.sif`` -- the file the Jobs tab looks for to decide
-    whether a container is on the resource, and the one a job then runs. It is written as ``.part``
-    and renamed only once the pull succeeded, so the ``.sif`` existing means the image is complete
-    (a failed or interrupted pull leaves no ``.sif`` behind)."""
+    whether a container is on the resource, and the one a job then runs. The ``.sif`` appears only once
+    the pull succeeded and was copied in full (a failed or interrupted pull leaves none behind). See
+    ``_PULL_LINES`` for how the pull is kept from interfering with the node it runs on."""
     name = sif_name(image_ref)
     lines = [
         _RUNTIME_DETECT,
-        'mkdir -p "$PROTHUB_CONTAINER_DIR"',
         f'SIF="$PROTHUB_CONTAINER_DIR/{name}"',
-        f'"$CONTAINER_RUNTIME" pull --force "$SIF.part" docker://{image_ref} '
-        '&& mv -f "$SIF.part" "$SIF" || { rm -f "$SIF.part"; exit 1; }',
+        *_PULL_LINES,
+        'if timeout --kill-after=60 ' + str(PULL_TIMEOUT_S) + ' env HOME="$PULL_SCRATCH/home" \\',
+        '        SINGULARITY_CACHEDIR="$PULL_SCRATCH/cache" APPTAINER_CACHEDIR="$PULL_SCRATCH/cache" \\',
+        '        SINGULARITY_TMPDIR="$PULL_SCRATCH" APPTAINER_TMPDIR="$PULL_SCRATCH" \\',
+        f'        nice -n 19 "$CONTAINER_RUNTIME" pull --force "$PULL_SCRATCH/image.sif" docker://{image_ref} \\',
+        '        && cp "$PULL_SCRATCH/image.sif" "$PART" && mv -f "$PART" "$SIF"; then',
+        '    :',
+        'else',
+        '    echo "The container download did not complete." >&2',
+        '    exit 1',
+        'fi',
     ]
 
     def _invocation(exec_style: str, cpu_expr: str) -> str:

@@ -1057,8 +1057,85 @@ def phase_docking_box():
     print("EXPORT VINA CONFIG WORKS WITH A FULLY MANUAL, NEVER-INFERRED BOX OK")
 
 
+def phase_neutralize():
+    """Neutralize (System building tab): needs a built topology, reads the net
+    charge from it, replaces waters with ions, and edits the PSF in place."""
+    from PySide6.QtWidgets import QFileDialog, QMessageBox
+    import numpy as np
+    from prothub.builds.charmm import psfbuilder as PB
+    from prothub.core import solvate as SV
+    if PB.find_vmd() is None or SV.find_gmx() is None:
+        print("SKIP: VMD or gmx not found — Neutralize flow unverified")
+        print("NEUTRALIZE UI OK (skipped)")
+        return
+
+    win = MainWindow()
+    panel = win.system_build_panel
+    win.load_example("1UBQ"); app.processEvents()
+    win.structure_panel.select("1UBQ"); app.processEvents()
+    assert not panel.neutralize_btn.isEnabled(), "no topology yet -> nothing to read a charge from"
+    assert "topology" in panel.neutralize_info.text().lower(), panel.neutralize_info.text()
+
+    win._on_solvate(5.0); app.processEvents()
+    win.structure_panel.select("1UBQ_solvated"); app.processEvents()
+    assert not panel.neutralize_btn.isEnabled(), "solvated but still no topology"
+
+    td = Path(tempfile.mkdtemp())
+    out = td / "ubq_solv.psf"
+    orig = (QFileDialog.getSaveFileName, QMessageBox.information, QMessageBox.question,
+            QMessageBox.critical, QMessageBox.warning)
+    QFileDialog.getSaveFileName = staticmethod(lambda *a, **k: (str(out), ""))
+    QMessageBox.information = staticmethod(lambda *a, **k: None)
+    QMessageBox.question = staticmethod(lambda *a, **k: QMessageBox.Yes)
+    QMessageBox.critical = staticmethod(lambda *a, **k: (_ for _ in ()).throw(
+        AssertionError(f"unexpected critical dialog: {a}")))
+    QMessageBox.warning = staticmethod(lambda *a, **k: None)
+    real_charge = SV.topology_charge
+    try:
+        win._on_generate_psf(); app.processEvents()
+        psf_comp = win.ctx.asm.get("1UBQ_solvated_psf")
+        assert psf_comp is not None and psf_comp.psf_path is not None, win.ctx.asm.names()
+        win.structure_panel.select("1UBQ_solvated_psf"); app.processEvents()
+        assert panel.neutralize_btn.isEnabled()
+        assert "net charge" in panel.neutralize_info.text(), panel.neutralize_info.text()
+        n_before = psf_comp.n_atoms
+        names_before = list(win.ctx.asm.names())
+
+        # ubiquitin is neutral: nothing to add, and no new structure
+        panel.neutralize_btn.click(); app.processEvents()
+        assert "already neutral" in panel.status.text(), panel.status.text()
+        assert win.ctx.asm.names() == names_before
+        print("NEUTRALIZE ON AN ALREADY-NEUTRAL TOPOLOGY ADDS NOTHING OK")
+
+        # pin a +2 charge to exercise the ion path with this small neutral system
+        SV.topology_charge = lambda u: 2.0
+        panel.neutralize_btn.click(); app.processEvents()
+    finally:
+        SV.topology_charge = real_charge
+        (QFileDialog.getSaveFileName, QMessageBox.information, QMessageBox.question,
+         QMessageBox.critical, QMessageBox.warning) = orig
+
+    ion_comp = win.ctx.asm.get("1UBQ_solvated_psf_ionized")
+    assert ion_comp is not None, win.ctx.asm.names()
+    assert ion_comp.psf_path is not None, "the PSF is edited in place, not detached"
+    assert ion_comp.n_atoms == n_before - 4, (ion_comp.n_atoms, n_before)   # 2 waters lose 2 H each
+    ions = ion_comp.universe.select_atoms("resname CLA")
+    assert ions.n_atoms == 2 and set(ions.segids) == {"IONS"}, (ions.n_atoms, set(ions.segids))
+    assert np.allclose(ions.charges, -1.0) and np.allclose(ions.masses, 35.45)
+    assert abs(float(ion_comp.universe.atoms.charges.sum()) - (-2.0)) < 1e-3
+    assert psf_comp.visible is False and win.ctx._current == ion_comp.name
+    assert "CLA" in panel.status.text(), panel.status.text()
+    print("NEUTRALIZE REPLACES WATERS WITH ION RESIDUES IN THE EXISTING PSF OK")
+
+    win._undo(); app.processEvents()
+    assert "1UBQ_solvated_psf_ionized" not in win.ctx.asm.names()
+    print("NEUTRALIZE UNDOABLE OK")
+
+
+
 phase_psf_topology()
 phase_generate_psf_confirm_segments()
+phase_neutralize()
 phase_resname_alias()
 phase_protonation_scan()
 phase_protonation_metal_conflict()

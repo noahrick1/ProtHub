@@ -24,6 +24,7 @@ runs inline.
 """
 from __future__ import annotations
 
+import threading
 from typing import Any, Callable, Optional
 
 from PySide6.QtCore import QCoreApplication, QEventLoop, QObject, Qt, QThread, Signal, Slot
@@ -36,6 +37,11 @@ _DIALOG_DELAY_MS = 400
 _active = False
 _invoker: Optional["_MainInvoker"] = None
 
+# Worker bodies run one at a time. A resource has a single SSH connection, and
+# a background check must not overlap an action the user starts meanwhile.
+_io_lock = threading.RLock()
+_quiet_runs: set = set()
+
 
 class _Worker(QThread):
     def __init__(self, fn: Callable, args: tuple, kwargs: dict, parent: Optional[QObject] = None):
@@ -46,7 +52,8 @@ class _Worker(QThread):
 
     def run(self) -> None:
         try:
-            self.result = self._fn(*self._args, **self._kwargs)
+            with _io_lock:
+                self.result = self._fn(*self._args, **self._kwargs)
         except BaseException as exc:   # re-raised in the caller's thread
             self.error = exc
 
@@ -103,6 +110,58 @@ class _MainInvoker(QObject):
         if "error" in box:
             raise box["error"]
         return box.get("result")
+
+
+class _QuietRun(QObject):
+    """One :func:`run_quietly` call: lives on the UI thread, so the worker's
+    ``finished`` signal reaches :meth:`_deliver` there."""
+
+    def __init__(self, fn: Callable, args: tuple, kwargs: dict,
+                 on_done: Callable, on_error: Optional[Callable]):
+        super().__init__()
+        self._worker = _Worker(fn, args, kwargs)
+        self._on_done, self._on_error = on_done, on_error
+        self._worker.finished.connect(self._deliver)
+
+    def start(self) -> None:
+        _quiet_runs.add(self)
+        self._worker.start()
+
+    @Slot()
+    def _deliver(self) -> None:
+        worker = self._worker
+        worker.wait()
+        try:
+            if worker.error is not None:
+                if self._on_error is not None:
+                    self._on_error(worker.error)
+            else:
+                self._on_done(worker.result)
+        finally:
+            _quiet_runs.discard(self)
+            worker.deleteLater()
+            self.deleteLater()
+
+
+def run_quietly(fn: Callable, *args, on_done: Callable,
+                on_error: Optional[Callable] = None, **kwargs) -> None:
+    """Run ``fn(*args, **kwargs)`` on a worker thread for a check the user did
+    not ask for (a periodic status poll): no wait cursor, no busy dialog, and
+    input stays live. ``on_done(result)`` -- or ``on_error(exception)`` -- is
+    called later on the UI thread, so it may touch widgets; ``fn`` must not
+    (the rules for :func:`run_blocking` apply). Outside a running Qt
+    application it runs inline."""
+    app = QApplication.instance()
+    if app is None or not _on_ui_thread():
+        try:
+            result = fn(*args, **kwargs)
+        except BaseException as exc:
+            if on_error is not None:
+                on_error(exc)
+            return
+        on_done(result)
+        return
+    _QuietRun(fn, args, kwargs, on_done, on_error).start()
 
 
 def _on_ui_thread() -> bool:

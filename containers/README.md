@@ -236,10 +236,12 @@ Set `JobKind.image_ref` to your image's fixed ref, and set `use_sif=True` on the
 grey and unselectable until its image is on the connected resource. Every registered kind with `image_ref`
 is handled generically (`HpcController._container_refs()`); nothing to build.
 
-How it works (`core/image_pull.py`): each resource keeps its images in `<work_dir>/.prothub_containers/`,
-one `<name>.sif` per image (the name is the sanitized image ref). Connecting to a resource, or switching
-resource or work directory, lists that folder and shows which images are there. **Download** submits a
-one-line pull to the resource (a small Slurm job on a cluster, a subprocess locally) that writes
+How it works (`core/image_pull.py`): each resource keeps its images in the visible folder
+`<work_dir>/containers/`, one `<name>.sif` per image (the name is the sanitized image ref) and, beside it,
+`<name>.download/` with that download's script and log. Connecting to a resource, or switching
+resource or work directory, lists that folder and shows which images are there, with their sizes and a
+**Delete** button. **Download** sends a one-line pull to the resource (by default detached on the login node
+over SSH; optionally a small Slurm job; a subprocess locally) that writes
 `<name>.sif.part` and renames it to `<name>.sif` only when the pull succeeded, so an existing `.sif` is a
 complete image; while it runs, the row shows its progress. A job then runs that file
 (`"$PROTHUB_CONTAINER_DIR/<name>.sif"`, with the variable defined by every generated cluster script), so it

@@ -78,7 +78,6 @@ class StructureRepairController:
             self._on_membrane_section_toggled)
 
         self.waterbox_panel.solvateRequested.connect(self._on_solvate)
-        self.waterbox_panel.neutralizeRequested.connect(self._on_neutralize)
         self.modeling_panel.add_waterbox_section(self.waterbox_panel)
 
         self._structure_report_win = None   # StructureReportWindow, created on first open
@@ -937,7 +936,7 @@ class StructureRepairController:
             self.modeling_panel.set_membrane_embed_enabled(False)
             self.ctx.viewer.clear_membrane_footprint()
 
-    # ==================================================== solvate / ionize
+    # ======================================================= solvate
 
     def _on_solvate(self, padding: float) -> None:
         comp = self.win._export_target()
@@ -946,64 +945,44 @@ class StructureRepairController:
             return
 
         self.win.statusBar().showMessage("Solvating (gmx solvate)… this can take a moment")
-        solv_res = run_blocking(self.win, SV.solvate_box, comp.universe, padding=padding,
-                label="Solvating (gmx solvate)…")
+        wb = self.waterbox_panel
+        detect, layer, universe = wb.membrane_aware.isChecked(), wb.membrane_layer.value(), comp.universe
+
+        def _solvate():
+            # Detection scans every lipid residue, so it runs here in the
+            # worker with the solvation, not on the UI thread beforehand.
+            layout = SV.detect_membrane(universe) if detect else None
+            if layout is not None:
+                return layout, SV.solvate_membrane(universe, water_layer=layer)
+            return None, SV.solvate_box(universe, padding=padding)
+
+        membrane, solv_res = run_blocking(self.win, _solvate, label="Solvating (gmx solvate)…")
 
         if not solv_res.ok:
             QMessageBox.critical(self.win, "Solvate failed", solv_res.error or "See log.")
             self.waterbox_panel.set_status("Solvate failed — see dialog.")
             return
 
+        label = (f"Solvate membrane system '{comp.name}' (+{solv_res.n_waters_added} waters)"
+                 if membrane is not None
+                 else f"Solvate '{comp.name}' (+{solv_res.n_waters_added} waters)")
         new_comp = self.win._add_derived_component(
-            comp, solv_res.universe, f"{comp.name}_solvated",
-            f"Solvate '{comp.name}' (+{solv_res.n_waters_added} waters)")
-        self.waterbox_panel.set_status(
-            f"Solvated '{comp.name}' → new structure '{new_comp.name}': "
-            f"+{solv_res.n_waters_added} waters, box ~"
-            f"{solv_res.box_dims[0]:.0f}×{solv_res.box_dims[1]:.0f}×{solv_res.box_dims[2]:.0f} Å.")
+            comp, solv_res.universe, f"{comp.name}_solvated", label)
+        status = (f"Solvated '{comp.name}' → new structure '{new_comp.name}': "
+                  f"+{solv_res.n_waters_added} waters, box ~"
+                  f"{solv_res.box_dims[0]:.0f}×{solv_res.box_dims[1]:.0f}×"
+                  f"{solv_res.box_dims[2]:.0f} Å.")
+        if membrane is not None:
+            status = (f"Membrane detected ({membrane.n_lipids} lipids, rotated so the "
+                      f"normal is Z). {status[0].lower() + status[1:]} "
+                      f"{solv_res.n_core_waters_removed} water(s) removed from the "
+                      "hydrophobic core.")
+        if solv_res.warnings:
+            status += "\n" + "\n".join(solv_res.warnings)
+        self.waterbox_panel.set_status(status)
         self.win.statusBar().showMessage(
             f"Solvated '{comp.name}' → '{new_comp.name}' "
             f"(+{solv_res.n_waters_added} waters; original kept, hidden).")
-
-    def _on_neutralize(self) -> None:
-        comp = self.win._export_target()
-        if comp is None:
-            self.waterbox_panel.set_status("Select a structure first.")
-            return
-
-        self.win.statusBar().showMessage("Neutralizing… this can take a moment")
-        # Protonation/metal confirmation lives on the System building
-        # tab's Chemistry assignment section -- reached across tabs the
-        # same way every controller reaches self.win.<other panel>,
-        # since the net-charge estimate itself (core.residue_charge) is
-        # keyed off those confirmed states, not a build target or a
-        # built PSF (neither of which Waterbox depends on at all).
-        # The widget reads are call arguments, so they run on the UI thread.
-        ion_res = run_blocking(
-            self.win, SV.ionize_neutralize, comp.universe,
-            verdicts=self.win.system_build_panel.protonation_verdicts(),
-            metal_sites=self.win.system_build_panel.metal_sites(),
-            label="Adding ions…")
-
-        if not ion_res.ok:
-            QMessageBox.critical(self.win, "Neutralize failed", ion_res.error or "See log.")
-            self.waterbox_panel.set_status("Neutralize failed — see dialog.")
-            return
-        if ion_res.warnings:
-            QMessageBox.warning(self.win, "Neutralize — incomplete charge estimate",
-                "The net charge used to decide how many ions to add may be "
-                "incomplete:\n\n" + "\n".join(ion_res.warnings))
-
-        new_comp = self.win._add_derived_component(
-            comp, ion_res.universe, f"{comp.name}_ionized",
-            f"Neutralize '{comp.name}' (+{ion_res.n_ions_added} ions)")
-        self.waterbox_panel.set_status(
-            f"Neutralized '{comp.name}' → new structure '{new_comp.name}': "
-            f"charge {ion_res.charge_before:+d} → {ion_res.charge_after:+d} "
-            f"(+{ion_res.n_ions_added} ions).")
-        self.win.statusBar().showMessage(
-            f"Neutralized '{comp.name}' → '{new_comp.name}' "
-            f"(+{ion_res.n_ions_added} ions; original kept, hidden).")
 
     # =============================================================== undo
 

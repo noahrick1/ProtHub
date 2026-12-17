@@ -1,7 +1,7 @@
 """Geometry-based ion placement, replacing solvent molecules.
 
 Deciding how many ions a system needs is a counting problem
-(:mod:`prothub.core.residue_charge`); placing them is a geometry problem. Neither
+(read from a built topology, see :func:`prothub.core.solvate.topology_charge`); placing them is a geometry problem. Neither
 VMD's ``autoionize`` nor ``gmx genion`` can run before a force field has been
 chosen -- both need an existing topology (real atom charges, or a ``.tpr``)
 to work from -- so unlike solvation (``gmx solvate``, pure geometry, no
@@ -31,6 +31,11 @@ class IonPlacementResult:
     universe: Optional["mda.Universe"] = None
     n_placed: int = 0
     error: str = ""
+    # Index bookkeeping so a topology can be edited the same way: the original
+    # atom indices that survive (ascending; every other atom was a replaced
+    # water's hydrogen), and the ions' indices in the returned universe.
+    keep_indices: Optional[np.ndarray] = None
+    ion_indices: Optional[np.ndarray] = None
 
 
 def place_ions(universe, count: int, ion_resname: str, *, water_resname: str = "HOH",
@@ -105,10 +110,13 @@ def place_ions(universe, count: int, ion_resname: str, *, water_resname: str = "
         warnings.simplefilter("ignore")
         merged = mda.Merge(universe.atoms[keep_indices])
 
+    ion_indices = []
     for oi in waters_o.indices[chosen]:
         new_idx = new_index_of[int(oi)]
         atom = merged.atoms[new_idx]
         atom.residue.resname = ion_resname
         atom.name = ion_resname
+        ion_indices.append(new_idx)
 
-    return IonPlacementResult(True, merged, n_placed=len(chosen))
+    return IonPlacementResult(True, merged, n_placed=len(chosen), keep_indices=keep_indices,
+                              ion_indices=np.asarray(sorted(ion_indices), dtype=int))

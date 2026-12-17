@@ -375,40 +375,35 @@ def phase_solvent_environment():
 def phase_solvate_ionize_wiring():
     # Guard-clause messaging is always checked, no external tool needed. The
     # core solvate/ionize math itself is covered (Qt-free) by
-    # tests/test_residue_charge.py and tests/test_solvate.py (gated on gmx)
+    # tests/test_solvate.py (gated on gmx)
     # -- but *this* structure -- reading the currently selected structure's
     # live Universe, building a new Component, AddComponent-ing it, hiding
     # the source, and undo restoring the assembly -- only exists in
     # main_window's orchestration, so it can only be verified by actually
     # driving MainWindow. The new-structure part is gated on gmx being
-    # installed (solvation only -- ionization alone needs no external tool
-    # at all, since net charge now comes from confirmed state, not a PSF).
-    #
-    # Solvate and Neutralize are independent actions (separate signals,
-    # separate handlers, separate undoable Components) -- Neutralize must
-    # work standalone on an already-solvated structure, not only chained
-    # right after this panel's own Solvate.
+    # installed. (Neutralize is on the System building tab: see
+    # tests/test_ui_system_build.py.)
     from PySide6.QtWidgets import QMessageBox
     win = MainWindow()
 
     win.waterbox_panel.solvateRequested.emit(12.0)   # no structure selected
     assert "Select a structure" in win.waterbox_panel.status.text(), win.waterbox_panel.status.text()
-    win.waterbox_panel.neutralizeRequested.emit()   # no structure selected
-    assert "Select a structure" in win.waterbox_panel.status.text(), win.waterbox_panel.status.text()
-    print("SOLVATE/IONIZE GUARD-CLAUSE WIRING OK")
+    assert not hasattr(win.waterbox_panel, "neutralizeRequested"), (
+        "Neutralize lives on the System building tab now")
+    print("SOLVATE GUARD-CLAUSE WIRING OK")
 
     from prothub.core import solvate as SV
     if SV.find_gmx() is None:
-        print("SKIP: gmx not found — solvate/ionize new-structure behavior unverified")
-        print("SOLVATE/IONIZE NEW-STRUCTURE OK (skipped)")
+        print("SKIP: gmx not found — solvate new-structure behavior unverified")
+        print("SOLVATE NEW-STRUCTURE OK (skipped)")
         return
 
     win.load_example("1UBQ"); app.processEvents()
     win.structure_panel.select("1UBQ")
     orig = win.ctx.asm.get("1UBQ")
 
-    # No PSF needed at all now -- Solvate/Neutralize work directly on the
-    # selected structure's live Universe.
+    # No PSF needed -- Solvate works directly on the selected structure's
+    # live Universe.
     win._on_solvate(6.0); app.processEvents()
     assert win.ctx.asm.names() == ["1UBQ", "1UBQ_solvated"], win.ctx.asm.names()
     assert orig.visible is False, "source should be hidden, like Merge does"
@@ -417,55 +412,48 @@ def phase_solvate_ionize_wiring():
     solvated = win.ctx.asm.get("1UBQ_solvated")
     assert solvated.n_atoms > orig.n_atoms, "solvated copy should have added water"
 
-    # Neutralize, run right after Solvate: the currently-selected/exported
-    # target is now 1UBQ_solvated (auto-selected above), so this derives
-    # from THAT, not from the original 1UBQ. 1UBQ is already net-neutral
-    # (see test_residue_charge.py), so this adds 0 ions -- still exercises
-    # the whole wiring (a new Component, undoable, auto-selected).
-    win._on_neutralize(); app.processEvents()
-    assert win.ctx.asm.names() == ["1UBQ", "1UBQ_solvated", "1UBQ_solvated_ionized"], win.ctx.asm.names()
-    assert solvated.visible is False, "the solvated copy should be hidden, like Merge does"
-    assert win.ctx._current == "1UBQ_solvated_ionized", "the new structure should be auto-selected"
-    print("SOLVATE-THEN-NEUTRALIZE AS TWO INDEPENDENT UNDOABLE STEPS OK")
-
     win._undo(); app.processEvents()
-    assert win.ctx.asm.names() == ["1UBQ", "1UBQ_solvated"], (
-        "undo should remove only the neutralize step", win.ctx.asm.names())
-    win._undo(); app.processEvents()
-    assert win.ctx.asm.names() == ["1UBQ"], "undo should then remove the solvate step too"
+    assert win.ctx.asm.names() == ["1UBQ"], "undo should remove the solvate step"
     assert orig.n_atoms == 660
+    print("SOLVATE AS ONE UNDOABLE STEP OK")
 
-    # the actual motivating scenario: neutralizing a structure that's
-    # already solvated, with no _on_solvate call immediately preceding it in
-    # this run -- Neutralize must work from whatever's currently selected,
-    # not from some transient state Solvate happened to leave behind. 3PTB
-    # (Ca2+ -> nonzero net charge) is used since 1UBQ is neutral and would
-    # need 0 ions either way -- not a useful check that ions actually got
-    # added. 3PTB also carries a BEN ligand this flow never parameterizes,
-    # so its charge is correctly unaccounted-for -- exercising the
-    # warning dialog this leads to.
     win.load_example("3PTB"); app.processEvents()
     win.structure_panel.select("3PTB")
     win._on_solvate(6.0); app.processEvents()   # produces "3PTB_solvated"
+    assert "3PTB_solvated" in win.ctx.asm.names()
 
-    win.structure_panel.select("1UBQ")          # deselect -- nothing carried forward implicitly
-    win.structure_panel.select("3PTB_solvated")
+    # A lipid bilayer is solvated as a membrane system (water above/below
+    # only, in the membrane's own box) unless the panel's detection is off.
+    from test_solvate import _synthetic_bilayer
+    from prothub.core import commands as C
+    from prothub.core.assembly import Component
+    win._run(C.AddComponent(win.ctx.asm, Component("bilayer", _synthetic_bilayer())))
+    app.processEvents()
+    win.structure_panel.select("bilayer")
+    wb = win.waterbox_panel
+    assert wb.membrane_aware.isChecked(), "membrane detection defaults to on"
+    wb.membrane_layer.setValue(15.0)
+    win._on_solvate(wb.padding.value()); app.processEvents()
+    mem = win.ctx.asm.get("bilayer_solvated")
+    assert mem is not None, win.ctx.asm.names()
+    assert "Membrane detected" in wb.status.text() and "hydrophobic core" in wb.status.text(), wb.status.text()
+    dims = mem.universe.dimensions
+    assert abs(dims[0] - 85.0) < 3 and abs(dims[1] - 85.0) < 3 and abs(dims[2] - 68.0) < 3, dims
+    print("MEMBRANE SOLVATE VIA THE PANEL OK:", wb.status.text().splitlines()[0][:90])
 
-    orig_warn = QMessageBox.warning
-    QMessageBox.warning = staticmethod(lambda *a, **k: None)
-    try:
-        win._on_neutralize(); app.processEvents()
-    finally:
-        QMessageBox.warning = orig_warn
-    assert win.ctx.asm.names() == ["1UBQ", "3PTB", "3PTB_solvated", "3PTB_solvated_ionized"], (
-        "Neutralize must work on whatever is currently selected, independent "
-        "of what immediately preceded it", win.ctx.asm.names())
-    ionized_only = win.ctx.asm.get("3PTB_solvated_ionized")
-    ion_resnames = set(ionized_only.universe.atoms.resnames) & {"SOD", "CLA"}
-    assert ion_resnames, (
-        "neutralizing a charged, already-solvated structure should add SOD/CLA ions",
-        set(ionized_only.universe.atoms.resnames))
-    print("NEUTRALIZE ON THE CURRENTLY SELECTED (ALREADY-SOLVATED) STRUCTURE OK")
+    win.structure_panel.select("bilayer")
+    wb.membrane_aware.setChecked(False)
+    before = set(win.ctx.asm.names())
+    win._on_solvate(6.0); app.processEvents()
+    (plain_name,) = set(win.ctx.asm.names()) - before
+    plain = win.ctx.asm.get(plain_name)
+    assert "Membrane detected" not in wb.status.text(), wb.status.text()
+    pd = plain.universe.dimensions
+    assert pd[0] > 87.0 and pd[2] < 55.0, (
+        "untick -> pads the whole structure by the plain padding on every side, "
+        "not the membrane's box with a 15 A layer above and below", pd)
+    wb.membrane_aware.setChecked(True)
+    print("MEMBRANE DETECTION OFF -> PLAIN PADDING OK")
 
 
 def phase_set_beta_occupancy():

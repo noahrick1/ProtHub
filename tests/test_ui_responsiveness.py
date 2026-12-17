@@ -67,7 +67,7 @@ def phase_responsive_jobs_tab():
                 ctl._refresh_container_states()
         finally:
             HCTL.IP.scan_remote = orig
-        assert applied.get("states", {}).get("boltz2") == ("ready", "") and applied["can"], applied
+        assert applied.get("states", {}).get("boltz2") == ("ready", "0 B") and applied["can"], applied
         assert b.elapsed >= 1.4 and b.max_gap() < 0.3, (b.elapsed, b.max_gap())
         print(f"CONTAINER FOLDER CHECK STAYS RESPONSIVE OK (longest UI gap {b.max_gap() * 1000:.0f} ms over {b.elapsed:.1f}s)")
 
@@ -75,9 +75,12 @@ def phase_responsive_jobs_tab():
         runs = {}
         jp.set_sim_runs = lambda rows: runs.__setitem__("rows", rows)
         jp.selected_sim_name = lambda: ""
-        entries = [types.SimpleNamespace(name=n, is_dir=True) for n in ("run1", "run2", "run3")]
+        def listing(client, path):
+            names = {"/w": ["namd"], "/w/namd": ["run1", "run2", "run3"]}.get(path, [])
+            return types.SimpleNamespace(ok=True, error="",
+                                         entries=[types.SimpleNamespace(name=n, is_dir=True) for n in names])
         orig_list = HCTL.HPC.list_remote_dir
-        HCTL.HPC.list_remote_dir = lambda client, path: types.SimpleNamespace(ok=True, entries=entries, error="")
+        HCTL.HPC.list_remote_dir = listing
 
         def slow_text(client, tgt, name):
             time.sleep(0.5)
@@ -88,7 +91,7 @@ def phase_responsive_jobs_tab():
                 ctl._on_refresh_sim_list()
         finally:
             HCTL.HPC.list_remote_dir = orig_list
-        assert runs["rows"] == [("run1", "run1-status"), ("run2", "run2-status"), ("run3", "run3-status")], runs
+        assert runs["rows"] == [(f"namd/run{i}", f"namd/run{i}-status") for i in (1, 2, 3)], runs
         assert b.elapsed >= 1.4 and b.max_gap() < 0.3, (b.elapsed, b.max_gap())
         print(f"SIMULATION LIST REFRESH STAYS RESPONSIVE OK (longest UI gap {b.max_gap() * 1000:.0f} ms over {b.elapsed:.1f}s)")
     finally:

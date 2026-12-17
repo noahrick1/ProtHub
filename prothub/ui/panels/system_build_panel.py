@@ -1,8 +1,8 @@
 """System-building panel: manage the CHARMM36 pool, assign chemistry
 (protonation/disulfides/metals), generate a CHARMM PSF, then refine/dock
-the result. Waterbox (solvate/neutralize) moved to the Modeling tab once it
-stopped needing a built PSF at all -- see modeling_panel.py's own
-add_waterbox_section.
+the result, then neutralize it. Solvation lives on the Modeling tab (it needs
+no topology); neutralizing is here because the exact net charge only a built
+topology knows -- lipids, ligands and patched residues included.
 
 The panel is a thin view — the main window owns the model and does the work
 (download, import, detect, build). Here we present:
@@ -89,6 +89,7 @@ class SystemBuildPanel(QGroupBox):
                                                  # naturally the last step before building
                                                  # a docking receptor
     generateRequested = Signal()
+    neutralizeRequested = Signal()              # counter-ions for the selected structure's topology
     exportMol2Requested = Signal(list)          # resnames -- per-target meaning: CGenFF MOL2
                                                  # export, antechamber parameterization, or
                                                  # (docking target) ligand PDBQT export via Meeko
@@ -152,6 +153,9 @@ class SystemBuildPanel(QGroupBox):
         # Docking prep section below instead (a throwaway internal build,
         # never surfaced as a kept Component.artifacts entry).
         self._scope_to_targets(self.generate_section, {"charmm", "amber"})
+        self.neutralize_section = CollapsibleSection("Neutralize", self._build_neutralize_page())
+        lay.addWidget(self.neutralize_section)
+        self._scope_to_targets(self.neutralize_section, {"charmm", "amber"})
 
         # The guest section (Geometry refinement) is inserted here by
         # main_window, between Generate PSF and Docking prep -- see
@@ -585,6 +589,29 @@ class SystemBuildPanel(QGroupBox):
         lay.addWidget(self.gen_btn)
         lay.addStretch(1)
         return page
+
+    def _build_neutralize_page(self) -> QWidget:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(0, 0, 0, 0)
+        self.neutralize_info = QLabel("")
+        self.neutralize_info.setWordWrap(True)
+        lay.addWidget(self.neutralize_info)
+        self.neutralize_btn = QPushButton("Neutralize")
+        self.neutralize_btn.clicked.connect(lambda: self.neutralizeRequested.emit())
+        lay.addWidget(self.neutralize_btn)
+        self.set_neutralize_state(False, "Generate a topology first: the net charge is "
+                                         "read from it.")
+        lay.addStretch(1)
+        return page
+
+    def set_neutralize_state(self, enabled: bool, text: str, tooltip: str = "") -> None:
+        """Enable the Neutralize button and say why/what in the label above it."""
+        self.neutralize_btn.setEnabled(enabled)
+        self.neutralize_btn.setToolTip(tooltip or (
+            "Replaces waters with Na+/Cl- ions so the topology's net charge is zero."
+            if enabled else text))
+        self.neutralize_info.setText(text)
 
     def _build_docking_page(self) -> QWidget:
         """Box definition (geometry only -- doesn't need a PSF) and receptor

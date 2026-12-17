@@ -56,9 +56,11 @@ installed for you — see [what needs it](#what-works-without-vmd).
    reopens earlier files.
 2. **Clean up and repair** (*Modeling* tab): strip waters and ions, resolve alternate
    locations, check for clashes, fill missing residues, revert engineered mutations.
-3. **Build the system** (*System building* tab): check protonation (PropKa), disulfides and
-   metals, then build for **AMBER**, **CHARMM** (needs VMD) or **Vina docking**.
-4. **Solvate and neutralize** with the Waterbox section.
+3. **Solvate** (*Modeling* tab, Waterbox section). A lipid bilayer is solvated above and
+   below only, in the membrane's own periodic box.
+4. **Build the system** (*System building* tab): check protonation (PropKa), disulfides and
+   metals, then build for **AMBER**, **CHARMM** (needs VMD) or **Vina docking**. For a CHARMM
+   system, **Neutralize** then adds ions: it reads the exact net charge from the built PSF.
 5. **Hand off** (*Jobs* tab): prepare **GROMACS** input and run it locally or on a SLURM
    cluster, or export a **NAMD** simulation folder.
 
@@ -69,7 +71,7 @@ installed for you — see [what needs it](#what-works-without-vmd).
 | **Load and edit** | Open any number of structures (PDB, mmCIF), merge, delete or keep by selection, strip waters/ions/hydrogens, resolve alternate locations, translate/rotate/center. All undoable. |
 | **Select and align** | Named selections in MDAnalysis syntax, combinable across structures. Superpose by atoms or by sequence (mutant vs. wild type, different constructs), with outlier rejection. |
 | **Repair** | Detect steric clashes and relax them locally, fill missing-residue gaps (ProMod3), revert engineered mutations from the PDB's own `SEQADV`, find buried water sites, embed in a membrane. |
-| **Build a system** | Protonate at a given pH, resolve disulfides and metals, build a CHARMM PSF or an AMBER prmtop/inpcrd, parameterize ligands, solvate and neutralize. |
+| **Build a system** | Protonate at a given pH, resolve disulfides and metals, build a CHARMM PSF or an AMBER prmtop/inpcrd, parameterize ligands, then neutralize with ions. |
 | **Prepare input** | GROMACS `.top`/`.gro` plus one `.mdp` per stage; a NAMD simulation folder for your own NAMD; receptor and ligand PDBQT for Vina (via Meeko). |
 | **Run jobs** | Download a job's container to a resource once (the Jobs tab shows which ones each resource already has), then stage a GROMACS or Boltz-2 job (or any container image), push it to a SLURM cluster over SSH or run it locally, monitor it, pull results back. |
 | **Analyze** | Normal-mode flexibility (ANM), conformer ensembles, 2D protein–ligand interaction diagrams, trajectory playback (DCD/XTC/TRR). |

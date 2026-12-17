@@ -130,6 +130,15 @@ REGISTRY: list[Tunable] = [
             "Ion added to neutralise net negative charge.", choices=_ION_CHOICES),
     Tunable("solvate.anion", "CLA", "choice", "Solvation", "Neutralising anion",
             "Ion added to neutralise net positive charge.", choices=("CLA",)),
+    Tunable("solvate.membrane_layer", 20.0, "float", "Solvation", "Membrane water layer (Å)",
+            "Water thickness above and below a membrane system, measured from the "
+            "outermost solute atom. Seeds the Water-box panel.",
+            5.0, 60.0, 1.0, 1, restart=False),
+    Tunable("solvate.membrane_core_margin", 4.0, "float", "Solvation",
+            "Membrane core margin (Å)",
+            "How far inside the lipid phosphate planes the water-free hydrophobic core "
+            "starts. Larger keeps more interfacial water; smaller empties more of it.",
+            0.0, 10.0, 0.5, 1, restart=True),
 
     # ---- Implicit membrane (implicit_membrane.py) ----
     Tunable("membrane.half_thickness", 15.0, "float", "Implicit membrane", "Core half-thickness (Å)",

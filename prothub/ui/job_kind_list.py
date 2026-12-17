@@ -2,7 +2,8 @@
 
 A kind that needs a container image is only usable once that image is on the connected resource, so the row
 shows it: an image that is there is a normal, selectable entry; one that is not is dark grey, cannot be
-selected, and has a **Download** button (a running download shows its progress instead). Which images are on
+selected, and has a **Download** button (a running download shows its progress instead); a downloaded one
+shows its size and a **Delete** button. Which images are on
 the resource is decided by the caller (``HpcController`` lists the resource's container folder when it
 connects) and pushed in through :meth:`JobKindList.set_container_states`; this widget knows nothing about
 containers beyond "this kind needs one" and the four states below. Kinds that need no image (the generic
@@ -29,6 +30,7 @@ class _Row(QWidget):
         super().__init__()
         self.key, self.needs_container, self.available = key, needs_container, available
         self.base_tooltip = tooltip
+        self.state: Optional[str] = None      # what the last apply() put the row in
         self.setObjectName("jobKindRow")
         # transparent, so the list's selection highlight shows through the row
         self.setStyleSheet("#jobKindRow, #jobKindRow QLabel { background: transparent; }")
@@ -64,6 +66,8 @@ class _Row(QWidget):
             self._paint()
             return
         tip = self.base_tooltip
+        self.state = state
+        where = f"the resource's container folder ({folder})" if folder else "the resource"
         if state is None:
             self.selectable, self.grey = True, False
             self.status.setText("")
@@ -73,8 +77,12 @@ class _Row(QWidget):
             self.button.setToolTip(unknown_reason or "Connect to a resource to download this container.")
         elif state == READY:
             self.selectable, self.grey = True, False
-            self.status.setText("")
-            self.button.setVisible(False)
+            self.status.setText(detail)           # the image's size
+            self.button.setVisible(True)
+            self.button.setText("Delete")
+            self.button.setEnabled(can_download)
+            self.button.setToolTip(f"Delete this container from {where}. It can be downloaded again."
+                                   if can_download else (unknown_reason or "Connect to the resource first."))
         elif state == PULLING:
             self.selectable, self.grey = False, True
             self.status.setText("downloading…")
@@ -86,7 +94,6 @@ class _Row(QWidget):
             self.button.setVisible(True)
             self.button.setText("Retry" if state == FAILED else "Download")
             self.button.setEnabled(can_download)
-            where = f"the resource's container folder ({folder})" if folder else "the resource"
             self.button.setToolTip(f"Download this container to {where}." if can_download
                                    else (unknown_reason or "Connect to a resource to download this container."))
             if state == FAILED and detail:
@@ -98,6 +105,7 @@ class _Row(QWidget):
 class JobKindList(QWidget):
     kindChanged = Signal(str)            # the selected job-kind key
     downloadRequested = Signal(str)      # a row's Download button was pressed
+    deleteRequested = Signal(str)        # a downloaded row's Delete button was pressed
     refreshRequested = Signal()          # re-check which containers the resource has
 
     def __init__(self, parent=None):
@@ -121,6 +129,12 @@ class JobKindList(QWidget):
         self.refresh_btn.clicked.connect(lambda: self.refreshRequested.emit())
         head.addWidget(self.refresh_btn)
         lay.addLayout(head)
+        self.folder_label = QLabel("")
+        self.folder_label.setWordWrap(True)
+        self.folder_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.folder_label.setStyleSheet(f"color: {_GREY};")
+        self.folder_label.setVisible(False)
+        lay.addWidget(self.folder_label)
         self.list = QListWidget()
         self.list.setSelectionMode(QListWidget.SingleSelection)
         # the app theme pads every list item by 4 px, which would squeeze the row widget inside it
@@ -137,7 +151,7 @@ class JobKindList(QWidget):
         for key, label, tooltip, needs_container, available in kinds:
             row = _Row(key, label, tooltip, needs_container, available)
             row.setToolTip(tooltip)
-            row.button.clicked.connect(lambda _c=False, k=key: self.downloadRequested.emit(k))
+            row.button.clicked.connect(lambda _c=False, k=key: self._on_row_button(k))
             item = QListWidgetItem()
             item.setSizeHint(QSize(0, _ROW_H))
             self.list.addItem(item)
@@ -150,6 +164,10 @@ class JobKindList(QWidget):
         self.list.blockSignals(False)
         self._paint_selection()
         self._fit_height()
+
+    def _on_row_button(self, key: str) -> None:
+        """A row's one button is Delete once its image is there, Download (or Retry) otherwise."""
+        (self.deleteRequested if self._rows[key].state == READY else self.downloadRequested).emit(key)
 
     def _fit_height(self) -> None:
         h = len(self._items) * _ROW_H + 2 * self.list.frameWidth() + 2
@@ -169,6 +187,8 @@ class JobKindList(QWidget):
         container, or ``None`` when nothing is known (no resource, not connected). If the selected kind
         stops being selectable, the kind the user last chose is selected if it can be, else the first
         selectable one; the user's choice returns when it becomes selectable again."""
+        self.folder_label.setText(f"Container folder: {folder}" if folder else "")
+        self.folder_label.setVisible(bool(folder))
         for key, row in self._rows.items():
             state, detail = (states.get(key) or (None, "")) if states is not None else (None, "")
             row.apply(state, detail, can_download, unknown_reason, folder)

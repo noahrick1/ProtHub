@@ -151,6 +151,34 @@ def make_remote_dir(sftp, remote_dir: str) -> None:
 
 
 @dataclass
+class EnsureDirResult:
+    ok: bool
+    created: bool = False     # the folder did not exist and was made now
+    error: str = ""
+
+
+def ensure_remote_dir(client, remote_dir: str) -> EnsureDirResult:
+    """Check whether `remote_dir` exists on the resource and create it (with any missing parents) if
+    it does not. Never raises."""
+    try:
+        sftp = client.open_sftp()
+    except Exception as exc:
+        return EnsureDirResult(False, error=str(exc))
+    try:
+        try:
+            sftp.stat(remote_dir)
+            return EnsureDirResult(True, created=False)
+        except IOError:
+            pass
+        make_remote_dir(sftp, remote_dir)
+        return EnsureDirResult(True, created=True)
+    except Exception as exc:
+        return EnsureDirResult(False, error=str(exc))
+    finally:
+        sftp.close()
+
+
+@dataclass
 class PushResult:
     ok: bool
     n_files: int = 0

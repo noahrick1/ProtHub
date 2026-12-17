@@ -59,8 +59,10 @@ class _FakeClient:
         # (stdout, exit_code, stderr) — for tests that check the real exit
         # status (delete_remote_dir) rather than just text-scraping.
         self._responses = responses
+        self.commands: list = []     # every command sent, in order
 
     def exec_command(self, cmd):
+        self.commands.append(cmd)
         for key, value in self._responses.items():
             if key in cmd:
                 if isinstance(value, tuple):
@@ -344,7 +346,7 @@ def test_cluster_script_generation() -> None:
         assert f"--env NAMDEXECUTION={shlex.quote(expected_namdexecution)}" in text
         assert f"--env NAMD_VARIANT={expected_variant}" in text
         # the job runs the image downloaded to the resource's container folder, not a lazy docker:// pull
-        assert "export PROTHUB_CONTAINER_DIR=/scratch/me/.prothub_containers" in text
+        assert "export PROTHUB_CONTAINER_DIR=/scratch/me/containers" in text
         assert f'"$PROTHUB_CONTAINER_DIR/{CJ.sif_name(NJ.NAMD_IMAGE_REF)}"' in text
         assert "docker://" not in text
         assert '/opt/namd/entrypoint.sh "$1"' in text
@@ -368,7 +370,7 @@ def test_local_cluster_script_generation() -> None:
     assert f"--env NAMDEXECUTION={shlex.quote('namd3 +p8')}" in text
     assert "--env NAMD_VARIANT=cpu" in text
     assert "module load apptainer/1.3.0" in text
-    assert "export PROTHUB_CONTAINER_DIR=/tmp/prothub_work/.prothub_containers" in text
+    assert "export PROTHUB_CONTAINER_DIR=/tmp/prothub_work/containers" in text
     assert f'"$PROTHUB_CONTAINER_DIR/{CJ.sif_name(NJ.NAMD_IMAGE_REF)}"' in text
 
     # No modules configured -> no "module purge"/"module load" lines at all
@@ -1252,18 +1254,77 @@ def test_image_pull_module() -> None:
     assert IP.sanitize_image_ref("ghcr.io/x/y:tag") == "ghcr.io_x_y_tag"
     assert CJ.sif_name("ghcr.io/x/y:tag") == "ghcr.io_x_y_tag.sif"
 
-    # The pull writes <name>.sif.part and renames it only on success: a .sif that exists is complete.
+    # The pull must not be able to hurt the node it runs on. It builds on node-local scratch with the runtime's
+    # cache, build dir and even $HOME redirected there (the default cache under a shared home has left pulls
+    # idle and unkillable), runs at lowest priority under a hard time limit, and only a finished image is
+    # copied to the shared folder, under a per-job name, then renamed into place.
     line = CJ.pull_invocation("ghcr.io/x/y:tag")("single_node", "4")
     assert "command -v apptainer || command -v singularity" in line
-    assert 'mkdir -p "$PROTHUB_CONTAINER_DIR"' in line
     assert 'SIF="$PROTHUB_CONTAINER_DIR/ghcr.io_x_y_tag.sif"' in line
-    assert '"$CONTAINER_RUNTIME" pull --force "$SIF.part" docker://ghcr.io/x/y:tag' in line
-    assert '&& mv -f "$SIF.part" "$SIF"' in line and 'rm -f "$SIF.part"; exit 1' in line
+    assert 'mkdir -p "$PROTHUB_CONTAINER_DIR"' in line
+    assert 'PULL_SCRATCH=$(mktemp -d "${TMPDIR:-/tmp}/prothub-pull.XXXXXX")' in line
+    assert 'HOME="$PULL_SCRATCH/home"' in line
+    assert 'SINGULARITY_CACHEDIR="$PULL_SCRATCH/cache"' in line and 'APPTAINER_CACHEDIR="$PULL_SCRATCH/cache"' in line
+    assert f"timeout --kill-after=60 {CJ.PULL_TIMEOUT_S}" in line and "nice -n 19" in line
+    assert 'pull --force "$PULL_SCRATCH/image.sif" docker://ghcr.io/x/y:tag' in line
+    assert 'PART="$SIF.part.${SLURM_JOB_ID:-$$}"' in line
+    assert 'cp "$PULL_SCRATCH/image.sif" "$PART" && mv -f "$PART" "$SIF"' in line
+    assert "trap" in line and "exit 1" in line
+    assert "~/.singularity" not in line and "$HOME/.singularity" not in line
+
+    # Run the real script against a fake runtime: the cache and home are under $TMPDIR (never the user's home),
+    # the image ends up in the container folder, nothing is left behind -- on success or failure.
+    import subprocess
+    with tempfile.TemporaryDirectory() as td:
+        td = Path(td)
+        (td / "bin").mkdir(); (td / "scratch").mkdir(); (td / "home").mkdir()
+        (td / "bin" / "singularity").write_text(
+            '#!/bin/bash\n'
+            'echo "home=$HOME cache=$SINGULARITY_CACHEDIR acache=$APPTAINER_CACHEDIR tmp=$SINGULARITY_TMPDIR" > "$FAKE_LOG"\n'
+            'mkdir -p "$SINGULARITY_CACHEDIR"; touch "$SINGULARITY_CACHEDIR/blob"\n'
+            '[ "$FAKE_FAIL" = 1 ] && exit 3\n'
+            'echo sif > "$3"\n')
+        (td / "bin" / "singularity").chmod(0o755)
+        script = td / "pull.sh"
+        script.write_text("set -u\n" + line + "\n")
+
+        def run(fail):
+            env = {"PATH": f"{td/'bin'}:/usr/bin:/bin", "HOME": str(td / "home"), "TMPDIR": str(td / "scratch"),
+                   "PROTHUB_CONTAINER_DIR": str(td / "containers"), "FAKE_LOG": str(td / "log"),
+                   "FAKE_FAIL": "1" if fail else "0", "SLURM_JOB_ID": "77"}
+            return subprocess.run(["bash", str(script)], env=env, capture_output=True, text=True)
+        ok = run(False)
+        assert ok.returncode == 0, ok.stderr
+        sif = td / "containers" / "ghcr.io_x_y_tag.sif"
+        assert sif.exists() and [f.name for f in (td / "containers").iterdir()] == [sif.name], "image only, no .part"
+        seen = (td / "log").read_text()
+        assert f"home={td}/scratch/prothub-pull." in seen and f"cache={td}/scratch/prothub-pull." in seen, seen
+        assert f"acache={td}/scratch/prothub-pull." in seen and f"tmp={td}/scratch/prothub-pull." in seen, seen
+        assert str(td / "home") + " " not in seen and "home=" + str(td / "home") + " " not in seen, \
+            "the runtime must not see the user's real home"
+        assert not list((td / "scratch").iterdir()), "the scratch dir must be removed after a pull"
+        sif.unlink()
+        bad = run(True)
+        assert bad.returncode == 1 and "did not complete" in bad.stderr, bad.stderr
+        assert not list((td / "containers").glob("*")), "a failed pull leaves no image and no .part"
+        assert not list((td / "scratch").iterdir()), "the scratch dir must be removed after a failed pull too"
+
+    # The job request is the smallest the site allows: a target asking for a GPU, many CPUs, modules and a
+    # day-long walltime still gets a one-CPU, one-hour, no-GPU, no-module pull; partition/account are kept.
+    big = HC.ClusterTarget(name="big", host_alias="h", work_dir="/work", partition="gpu.p", account="acct",
+                           walltime="2-00:00:00", cpus_per_task=32, gpus="H100:4",
+                           modules=["NAMD/3.0", "CUDA/12"], extra_sbatch_lines=["#SBATCH --qos=normal"])
+    req = IP._pull_script(big, "ghcr.io/x/y:tag")
+    assert "#SBATCH --time=01:00:00" in req and "2-00:00:00" not in req, req
+    assert "--gres" not in req and "--cpus-per-task" not in req, req
+    assert "module load" not in req and "module purge" not in req, req
+    assert "#SBATCH --partition=gpu.p" in req and "#SBATCH --account=acct" in req and "--qos=normal" in req, req
+    assert big.walltime == "2-00:00:00" and big.gpus == "H100:4", "the user's target itself must not change"
 
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
         (root / "work").mkdir()
-        target = HC.ClusterTarget(name="rosa", host_alias="rosa", work_dir="/work")
+        target = HC.ClusterTarget(name="rosa", host_alias="rosa", work_dir="/work", pull_method="job")
         client = _FakeSSHClient(root, {
             "sbatch": ("Submitted batch job 123\n", 0),
             "squeue": ("RUNNING\n", 0),
@@ -1278,10 +1339,10 @@ def test_image_pull_module() -> None:
         submit_res = IP.remote_submit(client, target, "ghcr.io/x/y:tag")
         assert submit_res.ok, submit_res.error
         assert submit_res.job_id == "123"
-        pushed_dir = root / "work" / ".prothub_containers" / ".pull_ghcr.io_x_y_tag"
+        pushed_dir = root / "work" / "containers" / "ghcr.io_x_y_tag.download"
         assert (pushed_dir / "pull.sh").exists()
         script = (pushed_dir / "pull.sh").read_text()
-        assert "export PROTHUB_CONTAINER_DIR=/work/.prothub_containers" in script
+        assert "export PROTHUB_CONTAINER_DIR=/work/containers" in script
         assert "docker://ghcr.io/x/y:tag" in script
         assert (pushed_dir / ".prothub_pull_job_id").read_text().strip() == "123"
 
@@ -1303,12 +1364,12 @@ def test_image_pull_module() -> None:
         assert running.states["boltz2"].state == IP.MISSING
 
         # The pull finishes and the .sif appears: "ready" wins over the job's own state.
-        (root / "work" / ".prothub_containers" / "ghcr.io_x_y_tag.sif").write_text("sif")
+        (root / "work" / "containers" / "ghcr.io_x_y_tag.sif").write_text("sif")
         done = IP.scan_remote(client, target, refs)
         assert done.states["gromacs"].state == IP.READY and done.states["boltz2"].state == IP.MISSING
 
         # A job that ended without writing the image is a failure the user can retry, with the reason.
-        (root / "work" / ".prothub_containers" / "ghcr.io_x_y_tag.sif").unlink()
+        (root / "work" / "containers" / "ghcr.io_x_y_tag.sif").unlink()
         client._responses["squeue"] = ("FAILED\n", 0)
         failed = IP.scan_remote(client, target, refs)
         assert failed.states["gromacs"].state == IP.FAILED, failed.states
@@ -1319,14 +1380,129 @@ def test_image_pull_module() -> None:
     print("image_pull module OK (sif naming, atomic pull script, container-folder scan: missing/pulling/ready/failed)")
 
 
+def test_image_pull_login_node() -> None:
+    """The default download method: the same pull script, run detached on the login node over SSH, tracked
+    by pid + log instead of Slurm."""
+    ref = "ghcr.io/x/y:tag"
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        (root / "work").mkdir()
+        target = HC.ClusterTarget(name="rosa", host_alias="rosa", work_dir="/work", partition="gpu.p",
+                                  gpus="H100:4", modules=["namd/3"])
+        assert target.pull_method == IP.METHOD_LOGIN, "login-node pulling is the default method"
+        client = _FakeSSHClient(root, {"nohup": ("4242\n", 0), "ps -p": ("bash pull.sh\n", 0)})
+
+        res = IP.remote_submit(client, target, ref)
+        assert res.ok and res.job_id == "4242", res
+        pull_dir = root / "work" / "containers" / "ghcr.io_x_y_tag.download"
+        script = (pull_dir / "pull.sh").read_text()
+        # no scheduler preamble, no modules, still the hardened pull
+        assert "#SBATCH" not in script and "module " not in script, script
+        assert "export PROTHUB_CONTAINER_DIR=/work/containers" in script
+        assert f"docker://{ref}" in script and "nice -n 19" in script and "timeout --kill-after=60" in script
+        # a real shell parses it
+        subprocess.run(["bash", "-n", str(pull_dir / "pull.sh")], check=True)
+
+        # the launch command is detached from the SSH session and returns at once
+        launched = [c for c in client.commands if "nohup" in c]
+        assert len(launched) == 1
+        cmd = launched[0]
+        assert "setsid" in cmd and "< /dev/null" in cmd and "> pull.log 2>&1" in cmd and "echo $$ > .prothub_pull_pid" in cmd
+        assert "sbatch" not in "".join(client.commands), "no scheduler involved"
+
+        # status: alive while the recorded pid is our pull.sh, failed once it is gone
+        (pull_dir / ".prothub_pull_pid").write_text("4242\n")
+        (pull_dir / "pull.log").write_text("INFO:    Fetching OCI image...\n")
+        status = IP.remote_status(client, target, ref)
+        assert status.ok and status.state == "RUNNING" and "Fetching OCI image" in status.detail, status
+        client._responses["ps -p"] = ("", 1)
+        gone = IP.remote_status(client, target, ref)
+        assert gone.ok and gone.state == "FAILED", gone
+        client._responses["ps -p"] = ("python other_program.py\n", 0)    # recycled pid
+        assert IP.remote_status(client, target, ref).state == "FAILED"
+
+        refs = {"gromacs": ref}
+        assert IP.scan_remote(client, target, refs).states["gromacs"].state == IP.FAILED
+        client._responses["ps -p"] = ("bash pull.sh\n", 0)
+        assert IP.scan_remote(client, target, refs).states["gromacs"].state == IP.PULLING
+        (root / "work" / "containers" / "ghcr.io_x_y_tag.sif").write_text("sif")
+        assert IP.scan_remote(client, target, refs).states["gromacs"].state == IP.READY
+
+        # a never-started image, and a launch that returned no pid
+        assert IP.remote_status(client, target, "ghcr.io/other:tag").state == "not started"
+        client._responses["nohup"] = ("", 1, "bash: setsid: command not found")
+        bad = IP.remote_submit(client, target, "ghcr.io/other:tag")
+        assert not bad.ok and "setsid" in bad.error, bad
+    print("image_pull login-node OK (plain hardened script, detached launch, pid+log status)")
+
+
+def test_run_layout_and_image_delete() -> None:
+    """Runs live in <work_dir>/<job kind>/<name>; the kind folder is checked for and created on demand;
+    an image's size is reported by the scan and the image can be deleted without touching anything else."""
+    assert HC.run_relpath("namd", "test_equi") == "namd/test_equi"
+    assert HC.run_leaf("namd/test_equi") == "test_equi" and HC.run_leaf("plain") == "plain"
+    assert HC.CONTAINER_DIR_NAME == "containers", "the container folder is a visible folder"
+    assert not HC.CONTAINER_DIR_NAME.startswith(".") and not IP.pull_dirname("a/b:c").startswith(".")
+    assert HC.CONTAINER_DIR_NAME not in JK.all_keys(), "the container folder must never read as a job kind"
+
+    assert IP.format_size(0) == "0 B" and IP.format_size(420_000_000) == "420 MB"
+    assert IP.format_size(1_510_000_000) == "1.5 GB" and IP.format_size(5_590_000_000) == "5.6 GB"
+
+    ref = "ghcr.io/x/y:tag"
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        (root / "work").mkdir()
+        client = _FakeSSHClient(root, {})
+
+        # the kind folder is created the first time, found the second time
+        first = HPC.ensure_remote_dir(client, "/work/gromacs")
+        assert first.ok and first.created and (root / "work" / "gromacs").is_dir(), first
+        again = HPC.ensure_remote_dir(client, "/work/gromacs")
+        assert again.ok and not again.created, again
+
+        # scan: a ready image reports its size
+        cdir = root / "work" / "containers"
+        cdir.mkdir()
+        (cdir / "ghcr.io_x_y_tag.sif").write_bytes(b"x" * 1234)
+        target = HC.ClusterTarget(name="rosa", host_alias="rosa", work_dir="/work")
+        scan = IP.scan_remote(client, target, {"gromacs": ref})
+        assert scan.states["gromacs"].state == IP.READY and scan.states["gromacs"].size == 1234, scan.states
+
+        # remote delete: exactly the image and its download folder, nothing else in the container folder
+        res = IP.delete_image(client, target, ref)
+        assert res.ok, res.error
+        removals = [c for c in client.commands if c.startswith("rm -rf")]
+        assert removals == ["rm -rf /work/containers/ghcr.io_x_y_tag.sif",
+                            "rm -rf /work/containers/ghcr.io_x_y_tag.download"], removals
+
+        # a resource with no work directory is refused outright
+        refused = IP.delete_image(client, HC.ClusterTarget(name="n", host_alias="n"), ref)
+        assert not refused.ok and "work directory" in refused.error
+
+    with tempfile.TemporaryDirectory() as td:
+        local = HC.ClusterTarget(name="local", host_alias="", is_local=True, work_dir=td)
+        cdir = Path(td) / "containers"
+        (cdir / "ghcr.io_x_y_tag.download").mkdir(parents=True)
+        (cdir / "ghcr.io_x_y_tag.download" / "local_run.log").write_text("log")
+        (cdir / "ghcr.io_x_y_tag.sif").write_bytes(b"x" * 99)
+        (cdir / "ghcr.io_other_1.sif").write_bytes(b"keep")
+        scan = IP.scan_local(local, {"gromacs": ref})
+        assert scan.states["gromacs"].state == IP.READY and scan.states["gromacs"].size == 99
+        assert IP.delete_image(None, local, ref).ok
+        assert not (cdir / "ghcr.io_x_y_tag.sif").exists() and not (cdir / "ghcr.io_x_y_tag.download").exists()
+        assert (cdir / "ghcr.io_other_1.sif").exists(), "other images stay"
+        assert IP.delete_image(None, local, ref).ok, "deleting what is already gone is not an error"
+    print("run layout + image delete OK (kind/name paths, folder check-or-create, sizes, exact deletes)")
+
+
 def test_container_folder_scripts_and_local_scan() -> None:
     """The container folder in generated scripts (``~`` must still expand, odd characters must be
     quoted), the generic container job keeping its lazy pull, and the local scan."""
     home = HC.ClusterTarget(name="h", host_alias="h", work_dir="~/runs")
-    assert 'export PROTHUB_CONTAINER_DIR="$HOME/runs/.prothub_containers"' in HC.generate_cluster_script(
+    assert 'export PROTHUB_CONTAINER_DIR="$HOME/runs/containers"' in HC.generate_cluster_script(
         home, lambda *_: "true")
     spaced = HC.ClusterTarget(name="s", host_alias="s", work_dir="/data/my runs")
-    assert "export PROTHUB_CONTAINER_DIR='/data/my runs/.prothub_containers'" in HC.generate_cluster_script(
+    assert "export PROTHUB_CONTAINER_DIR='/data/my runs/containers'" in HC.generate_cluster_script(
         spaced, lambda *_: "true")
     no_dir = HC.ClusterTarget(name="n", host_alias="n")
     assert "PROTHUB_CONTAINER_DIR" not in HC.generate_cluster_script(no_dir, lambda *_: "true")
@@ -1340,14 +1516,14 @@ def test_container_folder_scripts_and_local_scan() -> None:
         refs = {"gromacs": "ghcr.io/x/g:1", "boltz2": "ghcr.io/x/b:1", "namd": "ghcr.io/x/n:1"}
         scan = IP.scan_local(target, refs)
         assert {k: v.state for k, v in scan.states.items()} == {k: IP.MISSING for k in refs}
-        cdir = Path(td) / ".prothub_containers"
+        cdir = Path(td) / "containers"
         cdir.mkdir()
         (cdir / CJ.sif_name("ghcr.io/x/g:1")).write_text("sif")
         # a running pull is "pulling"; one that left a log but no image is "failed" with its last line
-        pull_b = cdir / ".pull_ghcr.io_x_b_1"
+        pull_b = cdir / "ghcr.io_x_b_1.download"
         pull_b.mkdir()
         (pull_b / "local_run.log").write_text("FATAL: pull failed\n")
-        pull_n = cdir / ".pull_ghcr.io_x_n_1"
+        pull_n = cdir / "ghcr.io_x_n_1.download"
         pull_n.mkdir()
         (pull_n / "local_run.log").write_text("Fetching OCI image...\n")
         scan = IP.scan_local(target, refs, active={"namd"})
@@ -1633,6 +1809,8 @@ def main() -> None:
     test_job_kind_image_ref()
     test_namd_export_and_fep_script_gating()
     test_image_pull_module()
+    test_image_pull_login_node()
+    test_run_layout_and_image_delete()
     test_container_folder_scripts_and_local_scan()
     test_local_image_pull()
     test_delete_remote_dir()
