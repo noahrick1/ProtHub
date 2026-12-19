@@ -2,14 +2,20 @@
 
 This is the standard procedure for wiring a new external program into the
 Jobs tab as its own "job kind" — staged, run (locally or on an HPC cluster),
-monitored, and pulled back, the same way NAMD and Boltz-2 already are. It
-exists so the pattern behind those two doesn't have to be reverse-engineered
-from `docs/DEVELOPMENT_NOTES.md`'s milestone history (M24–M31) every time a third
+monitored, and pulled back, the same way NAMD, Boltz-2 and GROMACS already
+are. It exists so the pattern behind those doesn't have to be reverse-engineered
+from `docs/DEVELOPMENT_NOTES.md`'s milestone history (M24–M31) every time a new
 tool gets added.
 
 Read this top to bottom once; after that, use §8's checklist and copy
-whichever of `containers/boltz2/` or `containers/namd/` is the closer match
-for your tool.
+whichever of these is the closest match for your tool:
+
+- `containers/boltz2/`: a redistributable tool installed from a package index.
+- `containers/gromacs/`: a redistributable tool compiled from source in the
+  `Dockerfile` (pinned, checksum-verified release; CPU and CUDA variants side by
+  side), with its own README.
+- `containers/namd/`: a tool whose binary is licensed and has to be supplied by
+  the user (§7).
 
 ## 0. Do you need any of this at all?
 
@@ -83,6 +89,12 @@ default) on first use instead.
 
 `ENTRYPOINT ["/opt/<tool>/entrypoint.sh"]` — always an entrypoint script, not
 a bare binary invocation, so the status contract in §5 has somewhere to live.
+
+Put `LABEL org.opencontainers.image.source="https://github.com/noahrick1/ProtHub"`
+in the Dockerfile (every image here has it). GitHub links a published
+container package to a repository only through this label: without it the
+package is not listed under the repo, and publishing it as public does not fix
+that.
 
 ## 3. Input handling
 
@@ -175,6 +187,17 @@ your job kind needing to template it directly:
   freeze" on a 1-CPU cgroup with `num_workers=2`), and a 1-CPU request also
   gets minimal per-job memory on a `DefMemPerCPU` scheduler.
 
+### Where a run lives
+
+A run is written to `<work_dir>/<job kind key>/<run name>/` on the connected
+resource (for example `namd/test_equi`, `boltz2/my_prediction`). ProtHub checks
+whether the job-kind folder exists when a job is launched and creates it if
+not; the Runs list reads only the folders named after registered job kinds, so
+the `containers/` folder and anything else in the work directory is never
+mistaken for a run. The `key` you give your `JobKind` is therefore also the folder
+name users see: choose a short, folder-safe name and keep it stable, since
+renaming it would orphan the runs already under the old name.
+
 ### The status.json contract
 
 The entrypoint script — not ProtHub, not Slurm's own exit code — decides and
@@ -245,7 +268,11 @@ over SSH; optionally a small Slurm job; a subprocess locally) that writes
 `<name>.sif.part` and renames it to `<name>.sif` only when the pull succeeded, so an existing `.sif` is a
 complete image; while it runs, the row shows its progress. A job then runs that file
 (`"$PROTHUB_CONTAINER_DIR/<name>.sif"`, with the variable defined by every generated cluster script), so it
-never pulls at run time. Leave `image_ref` as `None` only for a kind with no single fixed image of its own
+never pulls at run time. The download route has not yet been run end to end on a
+real cluster, so check it (a real **Download** on a real resource, then a run of
+the kind) before relying on it for a new image; a resource's saved target can be switched
+from the login-node route to the Slurm one with `pull_method` (`"login"` or `"job"`) in its JSON.
+Leave `image_ref` as `None` only for a kind with no single fixed image of its own
 (the generic "container" kind: the image is user-typed per project, has no download step, and is always
 selectable).
 
@@ -316,13 +343,14 @@ that image later without re-deriving the question each time.
 ## 8. Checklist
 
 - [ ] Does the generic "container" job kind already cover this? (§0) If yes, stop here.
-- [ ] `containers/<tool>/Dockerfile` — noninteractive apt, `-runtime` unless proven otherwise needed, no build-time weight/model warmup.
+- [ ] `containers/<tool>/Dockerfile` — noninteractive apt, `-runtime` unless proven otherwise needed, no build-time weight/model warmup, and the `org.opencontainers.image.source` label (§2).
 - [ ] `containers/<tool>/entrypoint.sh` — status.json contract (§5), `set -uo pipefail`, tracker loop, real exit code.
 - [ ] Which licensing pattern (§7)? Redistributable → nothing extra. Gated → `dist/` + `containers/<tool>/README.md` + `if: false` CI job.
 - [ ] `prothub/core/<tool>_jobkind.py` — Project dataclass, `validate_project`, `_plan_stage` -> `StagePlan` (`copy_files`/`copy_trees`/`generated_files` for inputs, `containerized`/`needs_gpu`/`min_cpus` for resource shaping), `outputs`, `register()`.
 - [ ] Confirm the real output path/filename against one actual completed run, not just the tool's docs.
-- [ ] `hpc_engine.py` — add the `register()` call, in the desired picker order.
+- [ ] `hpc_engine.py` — add the `register()` call, in the desired picker order. The kind's `key` is also its run-folder name (§5), so choose it carefully.
+- [ ] `JobKind.image_ref` and `use_sif=True` on the `ContainerJobSpec`, so the kind gets its **Download** button (§5).
 - [ ] UI (§6) — only if the tool needs its own input fields beyond image+command.
 - [ ] `.github/workflows/build-containers.yml` — add the build/push job (mirror Boltz-2's; NAMD's `if: false` variant for a gated binary).
 - [ ] `tests/test_hpc.py` — validation edge cases, `_plan_stage`'s real StagePlan shape, a `stage_project()` end-to-end round trip (see `test_boltz2_jobkind`, `test_container_stage_project`).
-- [ ] A real run on a real cluster before calling it done — every job kind added so far (NAMD, Boltz-2) needed at least one real Rosa run to find something the design alone didn't catch (missing `--nv`, wrong GRES flag, a wrong assumed output path, a DataLoader deadlock, a missing compiler). Budget for it.
+- [ ] A real **Download** of the image on a real resource, then a real run on it, before calling it done — every job kind added so far (NAMD, Boltz-2) needed at least one real Rosa run to find something the design alone didn't catch (missing `--nv`, wrong GRES flag, a wrong assumed output path, a DataLoader deadlock, a missing compiler). Budget for it.
